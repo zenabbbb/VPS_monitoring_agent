@@ -74,6 +74,20 @@ def _update_task(from_commit: str, to_commit: str) -> str:
                                       dependents=dep_text)
 
 
+TRIM_KEEP_CHARS = 400
+TRIM_MARK = "[older result trimmed to save tokens; run the tool again if you need it]"
+
+
+def _trim_old_results(messages: list[dict], keep: int) -> None:
+    """Keep the last `keep` tool results in full; cut older big ones to a preview. Every call resends the whole
+    history, so old raw outputs are the main cost of a long run."""
+    idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    for i in idx[:-keep] if keep > 0 else idx:
+        c = messages[i].get("content") or ""
+        if isinstance(c, str) and len(c) > TRIM_KEEP_CHARS + 200 and TRIM_MARK not in c:
+            messages[i]["content"] = c[:TRIM_KEEP_CHARS] + f"\n... {TRIM_MARK}"
+
+
 class Runner:
     def __init__(self) -> None:
         self.task: asyncio.Task | None = None
@@ -201,7 +215,8 @@ class Runner:
                 if run["tokens_used"] >= run["token_budget"]:  # type: ignore[index]
                     self._pause(run_id, ctx, messages, run["kind"])  # type: ignore[index]
                     return
-                if last_prompt > cfg.agent.compaction_threshold * window:
+                _trim_old_results(messages, cfg.agent.keep_recent_tool_results)
+                if last_prompt > min(cfg.agent.compaction_threshold * window, cfg.agent.compaction_max_tokens):
                     messages = await self._compact(run_id, ctx, messages)
                     last_prompt = 0
                 reply = await llm.complete(messages, defs)
@@ -232,8 +247,7 @@ class Runner:
                 for c, (res, is_err) in zip(calls, results):
                     _event(run_id, "tool_result", {"name": c["function"]["name"], "result": res[:EVENT_TEXT_MAX],
                                                    "is_error": is_err})
-                    messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["function"]["name"],
-                                     "content": res})
+                    messages.append({"role": "tool", "tool_call_id": c["id"], "content": res})
                 self._save(run_id, ctx, messages)
         except asyncio.CancelledError:
             self._save(run_id, ctx, messages)

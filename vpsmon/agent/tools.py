@@ -14,7 +14,7 @@ from ..graph import render, store
 from ..secretfilter import is_secret_file, mask
 from ..shellparse import parse
 
-MAX_RESULT = 30_000
+MAX_RESULT = 12_000
 
 
 @dataclass
@@ -240,7 +240,7 @@ async def t_git_show(ctx: RunContext, rev: str, path: str | None = None) -> str:
 
 async def t_run_script(ctx: RunContext, language: str, code: str) -> str:
     r = await sandbox.run_script(_repo(), language, code, timeout=config.load().agent.script_timeout_s)
-    return mask(r.text())
+    return mask(r.text(MAX_RESULT))
 
 
 def _record_seen(ctx: RunContext, vps: str, command: str) -> None:
@@ -266,7 +266,7 @@ async def t_ssh_read(ctx: RunContext, vps: str, command: str) -> str:
         return f"ERROR: {e}"
     if r.exit_status == 0:
         _record_seen(ctx, vps, command)
-    return _cut(r.text())
+    return _cut(r.text(MAX_RESULT))
 
 
 async def t_prometheus_query(ctx: RunContext, kind: str, match: str | None = None) -> str:

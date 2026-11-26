@@ -31,6 +31,8 @@ async def check(name: str, up: dict | None = None) -> dict:
         except Exception:
             up = {}
     pu = up.get(v.ip) or up.get(v.name)
+    if pu is None and v.ip in ("127.0.0.1", "::1"):
+        pu = up.get("localhost")
     db.execute("""INSERT INTO vps_status(name, ssh_ok, ssh_error, checked_at, os, prometheus_up) VALUES(?,?,?,?,?,?)
                   ON CONFLICT(name) DO UPDATE SET ssh_ok=excluded.ssh_ok, ssh_error=excluded.ssh_error,
                   checked_at=excluded.checked_at, os=excluded.os, prometheus_up=excluded.prometheus_up""",

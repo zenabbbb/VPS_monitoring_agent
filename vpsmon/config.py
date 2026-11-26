@@ -76,6 +76,8 @@ class SSH(BaseModel):
 
 class Agent(BaseModel):
     compaction_threshold: float = 0.75
+    compaction_max_tokens: int = 120_000  # compact at this size even if the model's window is much bigger
+    keep_recent_tool_results: int = 10      # older tool results are trimmed to a short preview
     system_md_max_chars: int = 6000
     script_timeout_s: int = 60
 

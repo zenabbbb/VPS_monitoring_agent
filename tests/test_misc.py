@@ -50,3 +50,15 @@ async def test_sandbox(tmp_path):
                                  "try:\n  socket.create_connection(('1.1.1.1',80),2)\n  print('NET')\nexcept OSError:\n  print('nonet')\n"
                                  "try:\n  open('g','w')\nexcept OSError:\n  print('ro')\n")
     assert "['f.py']" in r.stdout and "nonet" in r.stdout and "ro" in r.stdout, r.text()
+
+
+def test_trim_old_tool_results():
+    from vpsmon.agent.runner import TRIM_MARK, _trim_old_results
+    msgs = [{"role": "system", "content": "s"}] + [{"role": "tool", "tool_call_id": str(i), "content": "x" * 5000} for i in range(15)]
+    _trim_old_results(msgs, 10)
+    tools = [m for m in msgs if m["role"] == "tool"]
+    assert all(TRIM_MARK in m["content"] for m in tools[:5])
+    assert all(m["content"] == "x" * 5000 for m in tools[5:])
+    before = [m["content"] for m in msgs]
+    _trim_old_results(msgs, 10)  # idempotent
+    assert [m["content"] for m in msgs] == before

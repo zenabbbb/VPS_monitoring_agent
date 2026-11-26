@@ -53,7 +53,7 @@ def _with_cache(messages: list[dict], model: str) -> list[dict]:
     return out
 
 
-async def complete(messages: list[dict], tools: list[dict] | None = None, max_tokens: int = 8192,
+async def complete(messages: list[dict], tools: list[dict] | None = None, max_tokens: int = 16000,
                    model: str | None = None, api_key: str | None = None, base_url: str | None = None) -> Reply:
     cfg = config.load()
     model = model or cfg.llm.model

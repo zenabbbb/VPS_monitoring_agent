@@ -42,6 +42,11 @@ the graph high level and the summaries short. Do not copy code into the memory.
 - web_search and web_fetch: use them to find the DEFAULT config of a service at the version that runs (official
   docs, the project's repository, or the distro package), then compare it with the real config to find which logs
   are on, off or changed from the default.
+- Every call resends your whole history, so big outputs are expensive and only the latest results stay in full.
+  Filter on the server: `grep -vE '^\\s*(#|;|$)' FILE` for configs, `dpkg -l | grep -E 'nginx|postgres'` instead of the
+  full list, `ps -eo pid,user,comm,args --sort=comm | head -50`, `git_log` with a small max_count.
+- Save to the graph as you go (after each host or service), not at the end: saved work survives pauses and
+  compaction, and your history does not.
 - Run independent tool calls in parallel when you can.
 - update_plan keeps your step list. Use it at the start and keep it current; it survives context compaction.
 
@@ -137,7 +142,8 @@ INITIAL_TASK = """Build the memory from scratch.
 
 Plan (put it in update_plan first):
 1. Discovery. For each server: OS, CPU/RAM/disk, time zone, how apps run (docker / systemd / plain), running
-   services and containers, listening ports, cron jobs and timers. Read the deploy scripts in the codebase to see
+   services and containers, listening ports, scheduled jobs (`crontab -l`, `sudo crontab -l -u root`,
+   `ls /etc/cron.d /etc/cron.daily /etc/cron.hourly` and read the files there, `systemctl list-timers`). Read the deploy scripts in the codebase to see
    which server runs what. Read lockfiles/manifests for declared versions and ask the servers for running versions.
    Skip installed libraries and build output.
 2. Level 1 graph: hosts, processes, services, jobs and their edges. Use the user notes. Link services that talk to
@@ -146,8 +152,10 @@ Plan (put it in update_plan first):
    version only): build its Level 2 map (entry points, components, resources, dependencies, edges), linking calls
    to entry points in other services. Then write_summary for it.
 4. Logs: for each service (yours and third-party), find where logs go, compare its log config with the default
-   config of that version (web search), add log_source nodes for non-default logs, and make log suggestions
-   (config and code).
+   config of that version (web search, or the distro's sample/default files on the server), add log_source nodes
+   for non-default logs. Then, for EVERY log gap you found (for example no request time in the proxy log, slow
+   query log off in the database, no per-request log in the app), call suggest_config_log or suggest_code_log.
+   A gap you only mention in a summary is lost: the developer acts on suggestions.
 5. Metrics: note in each service's details which Prometheus job/metrics cover it.
 6. write_summary(scope="system").
 """

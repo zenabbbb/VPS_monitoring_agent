@@ -103,7 +103,9 @@ def upsert_node(*, id: str, type: str, kind: str, name: str, service: str | None
         if not service:
             raise GraphError("Level 2 nodes need 'service' (the Level 1 service name they belong to)")
         if service_node(service) is None:
-            raise GraphError(f"no Level 1 service named '{service}'; create it first")
+            names = [r["name"] for r in db.query("SELECT name FROM nodes WHERE type='service' ORDER BY name")]
+            raise GraphError(f"no Level 1 service named '{service}'. 'service' is the service NAME, not its id. "
+                             f"Existing names: {names or 'none yet; create the service node first'}")
     if type == "service":
         service = name
     if details is not None and not isinstance(details, dict):
@@ -133,7 +135,9 @@ def upsert_edge(src: str, dst: str, type: str, details: dict | None = None) -> d
         raise GraphError(f"missing node: {src if a is None else dst}")
     froms, tos = EDGE_RULES[type]
     if a["type"] not in froms or b["type"] not in tos:
-        raise GraphError(f"{type} goes from {sorted(froms)} to {sorted(tos)}; got {a['type']} -> {b['type']}")
+        fits = sorted(t for t, (f, to) in EDGE_RULES.items() if a["type"] in f and b["type"] in to)
+        raise GraphError(f"{type} goes from {sorted(froms)} to {sorted(tos)}; got {a['type']} -> {b['type']}. "
+                         f"Edge types that fit {a['type']} -> {b['type']}: {fits or 'none'}")
     details = details or {}
     if type == "uses" and details.get("action") not in USES_ACTIONS:
         raise GraphError(f"'uses' edges need details.action in {sorted(USES_ACTIONS)}")
