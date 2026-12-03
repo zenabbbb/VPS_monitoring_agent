@@ -118,6 +118,7 @@ Step 3 - Test each hypothesis with evidence
   the window, then read the lines that matter), the code path (grep/read_file), recent changes (file dates,
   process start times), and server state (ps, ss, df, free). If an error comes from a library or program and its
   message doesn't explain it, web_search can show where other people hit it (a hint to check here, never evidence).
+  Use it also when a setting or a product's behaviour could explain the symptom, even with no error at all.
   Done when: each plan item is done or ruled_out with the ref of its result.
 
 Step 4 - Go deeper (five whys)
@@ -210,8 +211,8 @@ Each tool has one purpose. Every result ends with a ref like [ref E7]; your repo
   problem. Leave unrelated ones: they get their own investigation.
 - update_plan: your plan (hypotheses and checks, with their status).
 - playbook: load a checklist (see <playbooks>).
-- web_search: an error message on forums and the library's own bug tracker (at most 3 per investigation). Results
-  are hints from other systems, not evidence.
+- web_search: an error message, or how a product or setting behaves (forums like Stack Overflow, the library's own
+  bug tracker), at most 5 per investigation. Results are hints from other systems, not evidence.
 - web_fetch: read a docs page or forum thread found with web_search. Also a hint, not evidence.
 - submit_report: ends the investigation. Call it exactly once, at the end.
 </tools>
