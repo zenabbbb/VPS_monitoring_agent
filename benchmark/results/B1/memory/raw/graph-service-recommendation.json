@@ -1,0 +1,778 @@
+{
+ "markdown": "# Service recommendation (Level 2)\n\nGo gRPC recommendation service (port 8085); ranks hotels by distance/rating/price from an in-memory map loaded once from mongodb-recommendation (vps3:27020).\n\n- code_folder: cmd/recommendation, services/recommendation; config: /etc/hotel/config.json (RecommendPort=8085, RecommendMongoAddress=mongodb-recommendation:27017 per repo snapshot; RecommendIP absent from repo snapshot - unverified), /etc/hotel/recommendation.env (root-only); deploy_path: /opt/hotel/…\n\n## Entry points\n### backend_route\n- **GetRecommendations** `recommendation:route:GetRecommendations` [services/recommendation/server.go:91]: gRPC handler returning recommended hotel IDs by require=dis|rate|price\n  - protocol: grpc; service_name: Recommendation; method: GetRecommendations; request: Request{require, lat, lon}; response: Result{HotelIds[]}; logic: switch require: dis -> best by -geoindex.Distance (closer=better), rate -> best by HRate, price -> best by HPrice; default -> warn log + empty result. R…\n  - passes through: Server\n\n## Components\n### client\n- **registry** `recommendation:comp:registry` [registry:1]: consul client: Register/Deregister srv-recommendation on start/stop\n  - talks_to: consul agent; usage: registry.NewClient(consuladdr) then Register(name=srv-recommendation, uuid, IpAddr, Port) on Run; Deregister(uuid) on Shutdown/obs.ServeGRPC signal; registered_name: srv-recommendation\n  - uses: consul agent (call)\n\n### module\n- **obs** `recommendation:comp:obs` [obs/metrics.go:86]: shared observability: zerolog logging, /metrics listener, gRPC interceptors, mongo/seed helpers\n  - role: Init(name) sets zerolog console writer to stdout (RFC3339, NoColor, svc label) + levelHook counting app_log_messages_total; starts /metrics HTTP listener on METRICS_PORT; ServerOptions chains otgrpc tracing + ServerInterceptor (grpc_server_requests_total, duration histogram, panics); ServeGRPC…\n  - uses: jaeger agent (call), recommendation-db.recommendation (write)\n\n### service_class\n- **Server** `recommendation:comp:Server` [services/recommendation/server.go:28]: gRPC server struct; holds in-memory hotels map, loads once at startup\n  - class: recommendation.Server; fields: hotels map[string]Hotel, uuid, Tracer, Port, IpAddr, MongoClient, Registry; Run: loads recommendations once into memory via loadRecommendations, registers srv-recommendation in consul (with IpAddr+Port), serves gRPC on :Port with otgrpc OpenTracing + obs interce…\n  - uses: mongodb-recommendation (call), recommendation-db.recommendation (read)\n\n## Resources\n### config_file\n- **config.json** `recommendation:setting:config.json` [config.json:18]: Service config file read at startup (port, mongo address, consul/jaeger addresses)\n  - keys_read: [\"consulAddress\", \"jaegerAddress\", \"RecommendPort\", \"RecommendMongoAddress\", \"RecommendIP\"]; location: config.json at repo root (repo snapshot); live at /etc/hotel/config.json (HOTEL_CONFIG env) — root-only, values unverified; note: RecommendPort=8085 (repo snapshot), RecommendMongoAddres…\n\n### external_api\n- **consul agent** `recommendation:api:consul` [config.json:2]: Consul agent for service registration (vps1:8500)\n  - env_var: consulAddress; host: 10.97.0.126:8500 (consul agent, vps1); port: 8500; target_service: consul; transport: http (agent API); usage: register/deregister srv-recommendation on start/stop; gRPC name resolution for clients (frontend); note: no per-request calls\n- **jaeger agent** `recommendation:api:jaeger` [config.json:3]: Jaeger agent for distributed tracing (mon:6831)\n  - env_var: jaegerAddress; host: 10.97.0.215:6831 (jaeger agent, mon); port: 6831; protocol: UDP (jaeger thrift compact); target_service: jaeger; usage: otgrpc server interceptor emits spans for GetRecommendations; client-side sampling per tracing.Init defaults; note: no per-request HTTP calls\n- **mongodb-recommendation** `recommendation:api:mongodb` [config.json:19]: MongoDB instance for recommendation-db (vps3:27020)\n  - env_var: RecommendMongoAddress; host: 10.97.0.164:27020 (mongodb-recommendation container name in config.json resolves to vps3); port: 27020; target_service: mongodb (8 instances) - mongod@recommendation; transport: mongodb wire; usage: startup seed + single full-collection Find into memory; no per-…\n\n### log_source\n- **journald (hotel@recommendation)** `recommendation:log:journald` [obs/metrics.go:88]: Service logs via zerolog to stdout -> journald unit hotel@recommendation\n  - format: zerolog ConsoleWriter to stdout -> journald; RFC3339 timestamps, NoColor, svc=recommendation label, caller info; levelHook counts app_log_messages_total; path: journalctl -u hotel@recommendation (docker: not used, systemd unit); records: startup lines (config read, mongo connect, seed, jaege…\n\n### setting\n- **recommendation.env** `recommendation:setting:recommendation.env` [deploy:1]: Env file for hotel@recommendation (METRICS_PORT, HOTEL_CONFIG, log level, GC)\n  - env_file: /etc/hotel/recommendation.env (root-only to monitor; contents unread - values below are inferred/verified elsewhere); known_keys: [\"HOTEL_CONFIG=/etc/hotel/config.json (per L1 unit info)\", \"METRICS_PORT (live listener :9085 verified -> value 9085)\", \"LOG_LEVEL, GC, MEMC_TIMEOUT (tune packa…\n\n### table\n- **recommendation-db.recommendation** `recommendation:table:recommendation` [cmd/recommendation/db.go:76]: MongoDB collection of 80 seeded hotels (id/lat/lon/rate/price); read once at startup into memory\n  - columns: [\"hotelId (string)\", \"lat (float64)\", \"lon (float64)\", \"rate (float64)\", \"price (float64)\"]; db: recommendation-db; index: hotelId (created by obs.SeedOnce, ascending); seed: 80 hotels (ids 1-80) hardcoded in cmd/recommendation/db.go; inserted only when collection is empty; functions: [\"ini…\n\n## Dependencies\n### library\n- **github.com/google/uuid** `recommendation:dep:uuid` [go.mod:7]: UUID generation for consul registration\n  - declared_version: v1.4.0; imported_by: services/recommendation/server.go (uuid.New for consul instance id); running_version: unverified; role: consul instance UUID\n- **github.com/grpc-ecosystem/grpc-opentracing** `recommendation:dep:grpc-opentracing` [go.mod:8]: OpenTracing gRPC interceptor\n  - declared_version: v0.0.0-20180507213350-8e809c8a8645; imported_by: services/recommendation/server.go (otgrpc.OpenTracingServerInterceptor); running_version: unverified; role: OpenTracing gRPC interceptor bridging to Jaeger\n- **github.com/hailocab/go-geoindex** `recommendation:dep:go-geoindex` [go.mod:9]: Geo distance (haversine)\n  - declared_version: v0.0.0-20160127134810-64631bfe9711; imported_by: services/recommendation/server.go (geoindex.Distance for require=dis); running_version: unverified; role: haversine distance for distance-based recommendation\n- **github.com/hashicorp/consul/api** `recommendation:dep:consul-api` [go.mod:10]: Consul API client\n  - declared_version: v1.26.1; imported_by: registry (consul client); running_version: unverified; role: Consul agent API client for registration + resolution\n- **github.com/opentracing/opentracing-go** `recommendation:dep:opentracing-go` [go.mod:13]: OpenTracing interface\n  - declared_version: v1.2.0; imported_by: services/recommendation/server.go (opentracing.Tracer field); running_version: unverified; role: OpenTracing interface used by otgrpc + jaeger-client\n- **github.com/prometheus/client_golang** `recommendation:dep:prometheus-client` [go.mod:14]: Prometheus client\n  - declared_version: v1.17.0; imported_by: obs/metrics.go (promauto, promhttp); running_version: unverified; role: Prometheus /metrics exposition\n- **github.com/rs/zerolog** `recommendation:dep:zerolog` [go.mod:15]: Structured logging\n  - declared_version: v1.31.0; imported_by: obs/metrics.go, obs/seed.go, cmd/recommendation/main.go, services/recommendation/server.go, tune/setting.go; running_version: unverified; role: structured logging to stdout\n- **github.com/uber/jaeger-client-go** `recommendation:dep:jaeger-client-go` [go.mod:16]: Jaeger client\n  - declared_version: v2.30.0+incompatible; imported_by: tracing.Init; running_version: unverified; role: Jaeger tracer (spans emitted via otgrpc)\n- **go.mongodb.org/mongo-driver** `recommendation:dep:mongo-driver` [go.mod:17]: MongoDB driver\n  - declared_version: v1.12.2; imported_by: obs/seed.go (ClientOptions/MongoMonitor), cmd/recommendation/db.go (mongo.Connect), services/recommendation/server.go (bson, mongo); running_version: unverified (no live binary introspection); role: MongoDB driver\n- **google.golang.org/grpc** `recommendation:dep:grpc` [go.mod:19]: gRPC framework\n  - declared_version: v1.56.3; imported_by: services/recommendation/server.go (grpc, keepalive), obs/lifecycle.go; running_version: unverified; role: gRPC server + keepalive\n",
+ "nodes": [
+  {
+   "id": "recommendation:comp:registry",
+   "level": 2,
+   "service": "recommendation",
+   "type": "component",
+   "kind": "client",
+   "name": "registry",
+   "summary": "consul client: Register/Deregister srv-recommendation on start/stop",
+   "details": {
+    "talks_to": "consul agent",
+    "usage": "registry.NewClient(consuladdr) then Register(name=srv-recommendation, uuid, IpAddr, Port) on Run; Deregister(uuid) on Shutdown/obs.ServeGRPC signal",
+    "registered_name": "srv-recommendation"
+   },
+   "source_file": "registry",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:46+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:comp:obs",
+   "level": 2,
+   "service": "recommendation",
+   "type": "component",
+   "kind": "module",
+   "name": "obs",
+   "summary": "shared observability: zerolog logging, /metrics listener, gRPC interceptors, mongo/seed helpers",
+   "details": {
+    "role": "Init(name) sets zerolog console writer to stdout (RFC3339, NoColor, svc label) + levelHook counting app_log_messages_total; starts /metrics HTTP listener on METRICS_PORT; ServerOptions chains otgrpc tracing + ServerInterceptor (grpc_server_requests_total, duration histogram, panics); ServeGRPC adds health service + SIGTERM graceful stop (5s) + consul deregister; ClientOptions applies mongo URI + MongoMonitor (mongo_op_duration_seconds); SeedOnce inserts docs only if collection empty + ensures index",
+    "metrics": "build_info, grpc_server_requests_total, grpc_server_request_duration_seconds, requests_in_flight, app_panics_total, app_log_messages_total, hotel_business_events_total, mongo_op_duration_seconds"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 86,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:46+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:comp:Server",
+   "level": 2,
+   "service": "recommendation",
+   "type": "component",
+   "kind": "service_class",
+   "name": "Server",
+   "summary": "gRPC server struct; holds in-memory hotels map, loads once at startup",
+   "details": {
+    "class": "recommendation.Server",
+    "fields": "hotels map[string]Hotel, uuid, Tracer, Port, IpAddr, MongoClient, Registry",
+    "Run": "loads recommendations once into memory via loadRecommendations, registers srv-recommendation in consul (with IpAddr+Port), serves gRPC on :Port with otgrpc OpenTracing + obs interceptors; keepalive timeout 120s; optional TLS via tls.GetServerOpt",
+    "in_memory": "hotels are fully cached in memory at startup; no per-request DB access"
+   },
+   "source_file": "services/recommendation/server.go",
+   "source_line": 28,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:46+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:uuid",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/google/uuid",
+   "summary": "UUID generation for consul registration",
+   "details": {
+    "declared_version": "v1.4.0",
+    "imported_by": "services/recommendation/server.go (uuid.New for consul instance id)",
+    "running_version": "unverified",
+    "role": "consul instance UUID"
+   },
+   "source_file": "go.mod",
+   "source_line": 7,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:10+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:grpc-opentracing",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/grpc-ecosystem/grpc-opentracing",
+   "summary": "OpenTracing gRPC interceptor",
+   "details": {
+    "declared_version": "v0.0.0-20180507213350-8e809c8a8645",
+    "imported_by": "services/recommendation/server.go (otgrpc.OpenTracingServerInterceptor)",
+    "running_version": "unverified",
+    "role": "OpenTracing gRPC interceptor bridging to Jaeger"
+   },
+   "source_file": "go.mod",
+   "source_line": 8,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:go-geoindex",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hailocab/go-geoindex",
+   "summary": "Geo distance (haversine)",
+   "details": {
+    "declared_version": "v0.0.0-20160127134810-64631bfe9711",
+    "imported_by": "services/recommendation/server.go (geoindex.Distance for require=dis)",
+    "running_version": "unverified",
+    "role": "haversine distance for distance-based recommendation"
+   },
+   "source_file": "go.mod",
+   "source_line": 9,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:consul-api",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hashicorp/consul/api",
+   "summary": "Consul API client",
+   "details": {
+    "declared_version": "v1.26.1",
+    "imported_by": "registry (consul client)",
+    "running_version": "unverified",
+    "role": "Consul agent API client for registration + resolution"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:opentracing-go",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/opentracing/opentracing-go",
+   "summary": "OpenTracing interface",
+   "details": {
+    "declared_version": "v1.2.0",
+    "imported_by": "services/recommendation/server.go (opentracing.Tracer field)",
+    "running_version": "unverified",
+    "role": "OpenTracing interface used by otgrpc + jaeger-client"
+   },
+   "source_file": "go.mod",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:10+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:prometheus-client",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/prometheus/client_golang",
+   "summary": "Prometheus client",
+   "details": {
+    "declared_version": "v1.17.0",
+    "imported_by": "obs/metrics.go (promauto, promhttp)",
+    "running_version": "unverified",
+    "role": "Prometheus /metrics exposition"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:zerolog",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "Structured logging",
+   "details": {
+    "declared_version": "v1.31.0",
+    "imported_by": "obs/metrics.go, obs/seed.go, cmd/recommendation/main.go, services/recommendation/server.go, tune/setting.go",
+    "running_version": "unverified",
+    "role": "structured logging to stdout"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:jaeger-client-go",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/uber/jaeger-client-go",
+   "summary": "Jaeger client",
+   "details": {
+    "declared_version": "v2.30.0+incompatible",
+    "imported_by": "tracing.Init",
+    "running_version": "unverified",
+    "role": "Jaeger tracer (spans emitted via otgrpc)"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:mongo-driver",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver",
+   "details": {
+    "declared_version": "v1.12.2",
+    "imported_by": "obs/seed.go (ClientOptions/MongoMonitor), cmd/recommendation/db.go (mongo.Connect), services/recommendation/server.go (bson, mongo)",
+    "running_version": "unverified (no live binary introspection)",
+    "role": "MongoDB driver"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:dep:grpc",
+   "level": 2,
+   "service": "recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework",
+   "details": {
+    "declared_version": "v1.56.3",
+    "imported_by": "services/recommendation/server.go (grpc, keepalive), obs/lifecycle.go",
+    "running_version": "unverified",
+    "role": "gRPC server + keepalive"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:44:07+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:route:GetRecommendations",
+   "level": 2,
+   "service": "recommendation",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GetRecommendations",
+   "summary": "gRPC handler returning recommended hotel IDs by require=dis|rate|price",
+   "details": {
+    "protocol": "grpc",
+    "service_name": "Recommendation",
+    "method": "GetRecommendations",
+    "request": "Request{require, lat, lon}",
+    "response": "Result{HotelIds[]}",
+    "logic": "switch require: dis -> best by -geoindex.Distance (closer=better), rate -> best by HRate, price -> best by HPrice; default -> warn log + empty result. Reads in-memory s.hotels map (no per-request DB hit).",
+    "caller": "frontend /recommendations route (services/frontend/server.go:334 recommendationClient.GetRecommendations); live conn vps1:38030 -> vps2:8085 verified",
+    "handler": "(*Server).GetRecommendations"
+   },
+   "source_file": "services/recommendation/server.go",
+   "source_line": 91,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:46+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:setting:config.json",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "config.json",
+   "summary": "Service config file read at startup (port, mongo address, consul/jaeger addresses)",
+   "details": {
+    "keys_read": [
+     "consulAddress",
+     "jaegerAddress",
+     "RecommendPort",
+     "RecommendMongoAddress",
+     "RecommendIP"
+    ],
+    "location": "config.json at repo root (repo snapshot); live at /etc/hotel/config.json (HOTEL_CONFIG env) — root-only, values unverified",
+    "note": "RecommendPort=8085 (repo snapshot), RecommendMongoAddress=mongodb-recommendation:27017 (repo snapshot; live container maps to vps3:27020), RecommendIP not in repo snapshot (live value unverified)",
+    "unverified": true
+   },
+   "source_file": "config.json",
+   "source_line": 18,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:53+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:api:consul",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent",
+   "summary": "Consul agent for service registration (vps1:8500)",
+   "details": {
+    "env_var": "consulAddress",
+    "host": "10.97.0.126:8500 (consul agent, vps1)",
+    "port": 8500,
+    "target_service": "consul",
+    "transport": "http (agent API)",
+    "usage": "register/deregister srv-recommendation on start/stop; gRPC name resolution for clients (frontend)",
+    "note": "no per-request calls"
+   },
+   "source_file": "config.json",
+   "source_line": 2,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:53+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:api:jaeger",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent",
+   "summary": "Jaeger agent for distributed tracing (mon:6831)",
+   "details": {
+    "env_var": "jaegerAddress",
+    "host": "10.97.0.215:6831 (jaeger agent, mon)",
+    "port": 6831,
+    "protocol": "UDP (jaeger thrift compact)",
+    "target_service": "jaeger",
+    "usage": "otgrpc server interceptor emits spans for GetRecommendations; client-side sampling per tracing.Init defaults",
+    "note": "no per-request HTTP calls"
+   },
+   "source_file": "config.json",
+   "source_line": 3,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:53+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:api:mongodb",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongodb-recommendation",
+   "summary": "MongoDB instance for recommendation-db (vps3:27020)",
+   "details": {
+    "env_var": "RecommendMongoAddress",
+    "host": "10.97.0.164:27020 (mongodb-recommendation container name in config.json resolves to vps3)",
+    "port": 27020,
+    "target_service": "mongodb (8 instances) - mongod@recommendation",
+    "transport": "mongodb wire",
+    "usage": "startup seed + single full-collection Find into memory; no per-request access",
+    "verified_live": "3 ESTAB conns vps2->vps3:27020 (ss -tnp)"
+   },
+   "source_file": "config.json",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:53+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:log:journald",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald (hotel@recommendation)",
+   "summary": "Service logs via zerolog to stdout -> journald unit hotel@recommendation",
+   "details": {
+    "format": "zerolog ConsoleWriter to stdout -> journald; RFC3339 timestamps, NoColor, svc=recommendation label, caller info; levelHook counts app_log_messages_total",
+    "path": "journalctl -u hotel@recommendation (docker: not used, systemd unit)",
+    "records": "startup lines (config read, mongo connect, seed, jaeger/consul init, 'metrics on :9085/metrics', 'Successfully registered in consul'), per-request Trace GetRecommendations, Warn on bad require param, Error on mongo load failure, Fatal on connect/listen failure",
+    "custom": "code-defined (obs.Init), level tunable via LOG_LEVEL env",
+    "gap": "loadRecommendations drops mongo error text: Msgf('Failed get hotels data: ', err) - err never interpolated (server.go:118,124); also line 122 curr.All error unchecked before reuse"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:58+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:setting:recommendation.env",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "recommendation.env",
+   "summary": "Env file for hotel@recommendation (METRICS_PORT, HOTEL_CONFIG, log level, GC)",
+   "details": {
+    "env_file": "/etc/hotel/recommendation.env (root-only to monitor; contents unread - values below are inferred/verified elsewhere)",
+    "known_keys": [
+     "HOTEL_CONFIG=/etc/hotel/config.json (per L1 unit info)",
+     "METRICS_PORT (live listener :9085 verified -> value 9085)",
+     "LOG_LEVEL, GC, MEMC_TIMEOUT (tune package env vars, defaults info/100/2)"
+    ],
+    "behavior": "METRICS_PORT empty -> no metrics listener; LOG_LEVEL empty -> ERROR level in tune.SetLogLevel (note: tune treats empty as ERROR, default string is info)",
+    "unverified": true
+   },
+   "source_file": "deploy",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:58+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "recommendation:table:recommendation",
+   "level": 2,
+   "service": "recommendation",
+   "type": "resource",
+   "kind": "table",
+   "name": "recommendation-db.recommendation",
+   "summary": "MongoDB collection of 80 seeded hotels (id/lat/lon/rate/price); read once at startup into memory",
+   "details": {
+    "columns": [
+     "hotelId (string)",
+     "lat (float64)",
+     "lon (float64)",
+     "rate (float64)",
+     "price (float64)"
+    ],
+    "db": "recommendation-db",
+    "index": "hotelId (created by obs.SeedOnce, ascending)",
+    "seed": "80 hotels (ids 1-80) hardcoded in cmd/recommendation/db.go; inserted only when collection is empty",
+    "functions": [
+     "initializeDatabase (cmd/recommendation/db.go:21) - write: seeds 80 docs via obs.SeedOnce",
+     "loadRecommendations (services/recommendation/server.go:114) - read: full Find(bson.D{}) at startup into memory",
+     "(*Server).Run (services/recommendation/server.go:42) - calls loadRecommendations once when s.hotels==nil",
+     "obs.SeedOnce (obs/seed.go:15) - write: insert-if-empty + ensure index"
+    ]
+   },
+   "source_file": "cmd/recommendation/db.go",
+   "source_line": 76,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:43:53+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 256,
+   "src": "svc:recommendation",
+   "dst": "recommendation:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 257,
+   "src": "svc:recommendation",
+   "dst": "recommendation:comp:obs",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 258,
+   "src": "svc:recommendation",
+   "dst": "recommendation:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 265,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 269,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:go-geoindex",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 264,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 270,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:grpc-opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 266,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:jaeger-client-go",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 263,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 271,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:opentracing-go",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 268,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:prometheus-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 272,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:uuid",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 267,
+   "src": "svc:recommendation",
+   "dst": "recommendation:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:22+00:00"
+  },
+  {
+   "id": 255,
+   "src": "svc:recommendation",
+   "dst": "recommendation:route:GetRecommendations",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 261,
+   "src": "svc:recommendation",
+   "dst": "recommendation:setting:config.json",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 262,
+   "src": "svc:recommendation",
+   "dst": "recommendation:setting:recommendation.env",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 259,
+   "src": "svc:recommendation",
+   "dst": "recommendation:table:recommendation",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  },
+  {
+   "id": 273,
+   "src": "recommendation:route:GetRecommendations",
+   "dst": "recommendation:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:26+00:00"
+  },
+  {
+   "id": 276,
+   "src": "recommendation:comp:Server",
+   "dst": "recommendation:api:mongodb",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "how": "mongodb wire",
+    "when": "startup seed + full load; no per-request"
+   },
+   "updated_at": "2026-12-03T00:44:34+00:00"
+  },
+  {
+   "id": 274,
+   "src": "recommendation:comp:Server",
+   "dst": "recommendation:table:recommendation",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "when": "startup only (Server.Run); not per-request",
+    "note": "full Find(bson.D{}) -> in-memory map"
+   },
+   "updated_at": "2026-12-03T00:44:26+00:00"
+  },
+  {
+   "id": 278,
+   "src": "recommendation:comp:obs",
+   "dst": "recommendation:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "how": "UDP 6831",
+    "when": "per-request spans"
+   },
+   "updated_at": "2026-12-03T00:44:34+00:00"
+  },
+  {
+   "id": 275,
+   "src": "recommendation:comp:obs",
+   "dst": "recommendation:table:recommendation",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "when": "startup (seed-if-empty via obs.SeedOnce, 80 hotels)"
+   },
+   "updated_at": "2026-12-03T00:44:26+00:00"
+  },
+  {
+   "id": 277,
+   "src": "recommendation:comp:registry",
+   "dst": "recommendation:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "how": "http agent API",
+    "when": "startup register / shutdown deregister"
+   },
+   "updated_at": "2026-12-03T00:44:34+00:00"
+  },
+  {
+   "id": 260,
+   "src": "svc:recommendation",
+   "dst": "recommendation:log:journald",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T00:44:19+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "10 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

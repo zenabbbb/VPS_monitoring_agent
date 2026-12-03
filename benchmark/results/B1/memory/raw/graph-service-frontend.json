@@ -1,0 +1,1046 @@
+{
+ "markdown": "# Service frontend (Level 2)\n\nGo HTTP front-end (vps1, port 5000) behind nginx: the only service users hit; fans out gRPC to all backends via consul name resolution; no DB/cache of its own.\n\n- code_folder: cmd/frontend, services/frontend; config: /etc/hotel/config.json (repo snapshot: FrontendPort=5000, consulAddress, jaegerAddress, KnativeDomainName empty, no FrontendIP key; live file root-only - values unverified), /etc/hotel/frontend.env (secret, unverified); deploy_path: /opt/hotel/cu…\n\n## Entry points\n### backend_route\n- **GET /cinema** `frontend:route:GET /cinema` [services/frontend/server.go:534]: Auth check then nearest cinemas for a hotel\n  - flow: userCli().CheckUser -> attractionsClient.NearbyCinema(hotelId) -> JSON message with cinema count; same auth-no-return quirk; handler: cinemaHandler; method: any; params: username,password (required, query string), hotelId (required); path: /cinema\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper\n- **GET /healthz** `frontend:route:GET /healthz` [services/frontend/server.go:106]: Liveness endpoint, returns 'ok'\n  - handler: inline closure, no obs.HTTP wrapper (not in the 15 live http_requests series; no trace middleware either - only limiter); method: any; path: /healthz; response: plain 'ok', always 200\n- **GET /hotels** `frontend:route:GET /hotels` [services/frontend/server.go:209]: Hotel search: fans out to search, then reservation (availability) + profile in parallel, returns GeoJSON\n  - method: any (handler ignores r.Method; blackbox probe uses GET); path: /hotels; handler: searchHandler; params: inDate,outDate (required), lat,lon (required, parsed float32, parse errors ignored), locale (default en); flow: 1) searchClient.Nearby (blocking, 500 on err); 2) wg.Add(2): reservationClie…\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper, rate limiter (per-client token bucket), TracedServeMux (per-request tracing)\n- **GET /museums** `frontend:route:GET /museums` [services/frontend/server.go:477]: Auth check then nearest museums for a hotel\n  - flow: userCli().CheckUser -> attractionsClient.NearbyMus(hotelId) -> JSON message with museum count; same auth-no-return quirk; handler: museumHandler; method: any; params: username,password (required, query string), hotelId (required); path: /museums\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper\n- **GET /recommendations** `frontend:route:GET /recommendations` [services/frontend/server.go:313]: Hotel recommendations by require=dis|rate|price, then profiles; returns GeoJSON\n  - method: any (probe uses GET); path: /recommendations; handler: recommendHandler; params: lat,lon (required, float64), require in {dis,rate,price} (required, else 400), locale (default en); flow: recommendationClient.GetRecommendations (500 on err) -> profileClient.GetProfiles (500 on err) -> geoJSON…\n- **GET /reservation** `frontend:route:GET /reservation` [services/frontend/server.go:628]: Reservation (booking) path: auth check + MakeReservation via reservation service\n  - flow: validate params (checkDataFormat YYYY-MM-DD) -> userCli().CheckUser (auth check, result only affects message, does NOT block) -> reservationClient.MakeReservation (CustomerName, HotelId[1], InDate, OutDate, RoomNumber) -> empty HotelId in response means Already reserved; 500 on gRPC error; han…\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper, rate limiter (per-client token bucket), TracedServeMux (per-request tracing)\n- **GET /restaurants** `frontend:route:GET /restaurants` [services/frontend/server.go:420]: Auth check then nearest restaurants for a hotel; auth failure does not stop the fetch\n  - flow: userCli().CheckUser -> attractionsClient.NearbyRest(hotelId) -> JSON message with restaurant count; same auth-no-return quirk; handler: restaurantHandler; method: any; params: username,password (required, query string), hotelId (required); path: /restaurants\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper\n- **GET /review** `frontend:route:GET /review` [services/frontend/server.go:363]: Auth check then fetch hotel reviews; auth failure does NOT stop the review fetch (quirk)\n  - flow: userCli().CheckUser -> message set on failure but NO return -> reviewClient.GetReviews(hotelId) -> JSON message with review count or Failed. No Reviews.; method: any; params: username,password (required, query string), hotelId (required); path: /review; quirk: wrong credentials still fetch and…\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper\n- **GET /user** `frontend:route:GET /user` [services/frontend/server.go:591]: Login check: forwards username/password (query params) to user service; no session state\n  - method: any; path: /user; handler: userHandler; params: username,password (required, sent in URL query string); flow: s.userCli() (lazy dial srv-user, 503 on dial error) -> userClient.CheckUser -> {\"message\": login success/fail}; security_note: password travels in query string -> visible in access l…\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper, rate limiter (per-client token bucket)\n\n### frontend_page\n- **GET / (static map page)** `frontend:route:GET /` [services/frontend/server.go:97]: Serves embedded static content: index.html hotel map page + stylesheets\n  - handler: http.FileServer(embedded fs, go:embed static/*) wrapped by cacheStatic; method: GET; path: /; static_files: services/frontend/static/index.html (map page, loads Google Maps JS from http://maps.google.com/maps/api/js in the browser - third-party call from client, not server) + static/stylesh…\n  - passes through: Server (gRPC client holders + HTTP handlers), obs.HTTP per-route metrics wrapper, rate limiter (per-client token bucket)\n  - uses: Google Maps JS API (browser-side) (call)\n\n## Components\n### client\n- **gRPC dialer (consul resolver + tracing/metrics interceptors)** `frontend:comp:dialer` [dialer/dialer.go:34]: Shared dialer: resolves srv-* via consul, adds tracing + client metrics interceptors, round_robin LB\n  - file: dialer/dialer.go; how: dialer.Dial uses the consul:// resolver (github.com/mbobakov/grpc-consul-resolver registered via blank import in server.go:24) to resolve srv-* names through the consul agent, with otgrpc client interceptor for tracing + obs.ClientInterceptor (grpc_client_requests_total,…\n  - uses: consul agent (service discovery) (call)\n\n### middleware\n- **TracedServeMux (per-request tracing)** `frontend:comp:tracedMux` [tracing/mux.go:25]: ServeMux wrapper opening an OpenTracing span per request (jaeger, 1% default sampling)\n  - class: TracedServeMux; covers: all routes except /healthz (registered via plain mux.Handle); file: tracing/mux.go; how: each Handle() wraps the handler in opentracing-contrib go-stdlib nethttp.Middleware with operation name 'HTTP <METHOD> <pattern>'; opens one span per HTTP request; sampling: jaeger…\n  - uses: jaeger agent (trace spans) (call)\n- **obs.HTTP per-route metrics wrapper** `frontend:comp:obsHTTP` [obs/interceptors.go:86]: Per-route metrics/panic-recovery/failure-logging middleware (http_requests_total, durations, panics)\n  - class: obs.HTTP(route) + cacheStatic for /; covers: all routes except /healthz; file: obs/interceptors.go:86; how: per-route middleware: counts http_requests_total{service,route,code}, observes http_request_duration_seconds and http_response_size_bytes, increments requests_in_flight{service,kind=htt…\n- **rate limiter (per-client token bucket)** `frontend:comp:rateLimiter` [services/frontend/limit.go:22]: Per-client rate limit middleware: 20 req/s average, burst 40, 429 above; applied outside all routes\n  - class: Server; covers: all 9 routes; field: wraps newLimiter().limit(mux) as the http.Server.Handler (server.go:113); file: services/frontend/limit.go; how: per-client token bucket keyed by r.RemoteAddr host; allow() refills at perClientRate and caps at perClientBurst; limit() returns 429 with Retry…\n\n### service_class\n- **Server (gRPC client holders + HTTP handlers)** `frontend:comp:Server` [services/frontend/server.go:36]: Main server struct holding 7 gRPC clients (6 eager + user lazy) and all route handlers\n  - class: Server; clients: searchClient (dial srv-search at startup), profileClient (srv-profile), recommendationClient (srv-recommendation), reservationClient (srv-reservation), reviewClient (srv-review), attractionsClient (srv-attractions) - all dialed in Run() before serving, hard error on any dial …\n\n## Resources\n### config_file\n- **/etc/hotel/config.json (shared hotel config)** `frontend:cfg:config.json` [config.json:1]: Shared JSON config read at startup: port, IP, consul + jaeger addresses, KnativeDomainName\n  - keys_frontend_reads: FrontendPort, FrontendIP, KnativeDomainName, jaegerAddress, consulAddress (cmd/frontend/main.go:34-41); CLI flags -jaegeraddr and -consuladdr override config values (main.go:39-40); KnativeDomainName empty -> consul://name?healthy=true round_robin dial branch (server.go:200-206)…\n- **/etc/hotel/frontend.env (per-service env)** `frontend:cfg:frontend.env` [deploy/systemd]: Per-service env file (METRICS_PORT, LOG_LEVEL, TLS etc); content secret - unverified\n  - env_vars: HOTEL_CONFIG=/etc/hotel/config.json (systemd unit, verified), EnvironmentFile=/etc/hotel/frontend.env (unit, verified; contents UNVERIFIED - file refused as secret by vpsmon); known tunables read by code: METRICS_PORT (obs.Init - 9080 live per Prometheus target), LOG_LEVEL (tune, default i…\n\n### external_api\n- **Google Maps JS API (browser-side)** `frontend:ext:google-maps-js` [services/frontend/static/index.html:40]: External data feed loaded by the map page in the visitor's browser (not by the server process)\n  - host: maps.google.com; url: http://maps.google.com/maps/api/js?sensor=false&callback=initMap (hardcoded in index.html:40); note: BROWSER-side call: the served index.html loads the Google Maps JS API from the visitor's browser; the frontend server itself makes no such request (may be off: only fires …\n- **consul agent (service discovery)** `frontend:ext:consul-api` [dialer/dialer.go:34]: Outside call: consul agent used to resolve all 7 backend service names (frontend itself is not registered)\n  - host: consul agent at config key consulAddress (repo snapshot value 'consul:8500'; on this host the consul agent runs on vps1:8500 - consul CLI verified live on vps1); protocol: HTTP agent API (consul/api client) consumed by the grpc-consul-resolver to translate srv-search/srv-profile/srv-recommenda…\n- **jaeger agent (trace spans)** `frontend:ext:jaeger-agent` [tracing/tracer.go:28]: Outside call: one span per HTTP request + client spans per gRPC call, sent to the jaeger agent (1% default)\n  - host: jaeger agent at config key jaegerAddress (repo snapshot 'jaeger:6831' -> on this deploy mon:6831; live value unverified, config.json root-only); protocol: UDP compact thrift to jaeger agent port 6831; spans flushed every 1s (tracing/tracer.go BufferFlushInterval); sampling: probabilistic 1% de…\n\n### file_store\n- **embedded static content (read-only)** `frontend:res:staticFiles` [services/frontend/server.go:31]: Embedded static web assets served on /; read-only, baked into binary\n  - bucket: embedded static/ folder from repo, baked into binary via go:embed (server.go:31); index.html (Google Maps page) + static/stylesheets/main.css (referenced by index.html:6); how: read-only; served via http.FileServer with Cache-Control: public, max-age=3600; note: only storage the frontend tou…\n\n### log_source\n- **journalctl -u hotel@frontend** `frontend:log:journald` [obs/metrics.go:88]: App log: zerolog to stdout captured by journald; level LOG_LEVEL (default info)\n  - command: journalctl -u hotel@frontend; format: zerolog ConsoleWriter -> stdout -> journald (RFC3339 timestamps, NoColor, fields svc=frontend + caller); level via LOG_LEVEL env (default info, tune/setting.go:32); records: startup (config/jaeger/consul/metrics), gRPC conn dials, per-route Trace lines …\n\n### setting\n- **LOG_LEVEL / GC / JAEGER_SAMPLE_RATIO env tunables** `frontend:setting:log-level` [tune/setting.go:32]: Env-driven tunables: log level, GC percent, tracer sample ratio\n  - settings: LOG_LEVEL (default info; ERROR/DEBUG/TRACE/WARNING accepted), GC percent (default 100), MEMC_TIMEOUT (default 2s - frontend does not create memcache clients, inherited from shared tune pkg), JAEGER_SAMPLE_RATIO (default 0.01); where: read from process env in tune/setting.go, tracing/tracer…\n- **systemd unit hotel@frontend** `frontend:setting:systemd` [deploy/systemd]: systemd template unit: env, working dir, restart policy, sandbox flags\n  - live_check: systemctl cat hotel@frontend on vps1: Environment=HOTEL_CONFIG=/etc/hotel/config.json, EnvironmentFile=/etc/hotel/%i.env, WorkingDirectory=/opt/hotel/current, User=hotel, Restart=on-failure RestartSec=3, LimitNOFILE=4096, NoNewPrivileges, ProtectSystem=full, PrivateTmp; no ExecStartPre, …\n\n## Dependencies\n### library\n- **google.golang.org/grpc** `frontend:dep:grpc` [go.mod:19]: gRPC client stack for all outbound backend calls\n  - declared: v1.56.3 (go.mod, verified); running: built into /opt/hotel/current/bin/frontend; version not separately verified; use: gRPC client connections to all backends (dialer.Dial, grpc.WithKeepaliveParams, WithChainUnaryInterceptor)\n- **hashicorp/consul/api** `frontend:dep:consul-api` [go.mod:10]: Consul HTTP agent client\n  - declared: v1.26.1 (go.mod; module replace github.com/hashicorp/consul => v1.15.7); use: consul agent client in registry.NewClient (name resolution input, consul:// scheme base)\n- **mbobakov/grpc-consul-resolver** `frontend:dep:grpc-consul-resolver` [go.mod:11]: grpc-consul-resolver: consul:// dialing scheme for srv-* lookups\n  - declared: v1.5.3 (go.mod); use: blank import in services/frontend/server.go:24 registers the consul:// gRPC resolver used by every backend dial\n- **opentracing (go + stdlib + otgrpc)** `frontend:dep:opentracing` [go.mod:13]: OpenTracing middleware/interceptor trio for request tracing\n  - declared: opentracing-go v1.2.0, opentracing-contrib/go-stdlib v1.0.0, grpc-ecosystem/grpc-opentracing v0.0.0-20180507213350 (go.mod); use: HTTP span per request (nethttp.Middleware in tracing/mux.go), client interceptor otgrpc.OpenTracingClientInterceptor in dialer\n- **prometheus/client_golang** `frontend:dep:prometheus-client` [go.mod:14]: Prometheus client metrics + /metrics endpoint\n  - declared: v1.17.0 (go.mod); use: metrics: obs.Init registers counters/histograms and serves /metrics on METRICS_PORT (9080) via promhttp\n- **rs/zerolog** `frontend:dep:zerolog` [go.mod:15]: Structured logging to stdout (journald)\n  - declared: v1.31.0 (go.mod); use: all application logging (zerolog/log), global level set by tune via LOG_LEVEL, console writer to stdout in obs.Init\n- **uber/jaeger-client-go** `frontend:dep:jaeger-client` [go.mod:16]: Jaeger tracing client\n  - declared: v2.30.0+incompatible (go.mod); use: jaeger tracer init (tracing.Init), probabilistic sampler 1% default, agent reporter UDP\n",
+ "nodes": [
+  {
+   "id": "frontend:comp:dialer",
+   "level": 2,
+   "service": "frontend",
+   "type": "component",
+   "kind": "client",
+   "name": "gRPC dialer (consul resolver + tracing/metrics interceptors)",
+   "summary": "Shared dialer: resolves srv-* via consul, adds tracing + client metrics interceptors, round_robin LB",
+   "details": {
+    "file": "dialer/dialer.go",
+    "how": "dialer.Dial uses the consul:// resolver (github.com/mbobakov/grpc-consul-resolver registered via blank import in server.go:24) to resolve srv-* names through the consul agent, with otgrpc client interceptor for tracing + obs.ClientInterceptor (grpc_client_requests_total, grpc_client_request_duration_seconds). KnativeDns branch (server.go:196) dials consul://consulAddr/name.KnativeDomain when set; else consul://consulAddr/name?healthy=true with round_robin load balancing via WithBalancer. TLS via tls.GetDialOpt() when TLS env set, else insecure. Keepalive 120s PermitWithoutStream.",
+    "note": "frontend does NOT self-register in consul (absent from catalog); it only uses consul as a DNS/name resolver for outgoing gRPC"
+   },
+   "source_file": "dialer/dialer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:53+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:comp:tracedMux",
+   "level": 2,
+   "service": "frontend",
+   "type": "component",
+   "kind": "middleware",
+   "name": "TracedServeMux (per-request tracing)",
+   "summary": "ServeMux wrapper opening an OpenTracing span per request (jaeger, 1% default sampling)",
+   "details": {
+    "class": "TracedServeMux",
+    "covers": "all routes except /healthz (registered via plain mux.Handle)",
+    "file": "tracing/mux.go",
+    "how": "each Handle() wraps the handler in opentracing-contrib go-stdlib nethttp.Middleware with operation name 'HTTP <METHOD> <pattern>'; opens one span per HTTP request",
+    "sampling": "jaeger probabilistic sampler, default 1% (tracing/tracer.go:14), overridable via JAEGER_SAMPLE_RATIO env"
+   },
+   "source_file": "tracing/mux.go",
+   "source_line": 25,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:comp:obsHTTP",
+   "level": 2,
+   "service": "frontend",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs.HTTP per-route metrics wrapper",
+   "summary": "Per-route metrics/panic-recovery/failure-logging middleware (http_requests_total, durations, panics)",
+   "details": {
+    "class": "obs.HTTP(route) + cacheStatic for /",
+    "covers": "all routes except /healthz",
+    "file": "obs/interceptors.go:86",
+    "how": "per-route middleware: counts http_requests_total{service,route,code}, observes http_request_duration_seconds and http_response_size_bytes, increments requests_in_flight{service,kind=http}, recovers panics (app_panics_total + 500), logs 'request failed' at Error for status >= 500",
+    "note": "obs.Init('frontend') sets the global zerolog logger (stdout console writer, RFC3339, NoColor, svc=frontend field) and starts the /metrics listener on METRICS_PORT (9080)"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 86,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:comp:rateLimiter",
+   "level": 2,
+   "service": "frontend",
+   "type": "component",
+   "kind": "middleware",
+   "name": "rate limiter (per-client token bucket)",
+   "summary": "Per-client rate limit middleware: 20 req/s average, burst 40, 429 above; applied outside all routes",
+   "details": {
+    "class": "Server",
+    "covers": "all 9 routes",
+    "field": "wraps newLimiter().limit(mux) as the http.Server.Handler (server.go:113)",
+    "file": "services/frontend/limit.go",
+    "how": "per-client token bucket keyed by r.RemoteAddr host; allow() refills at perClientRate and caps at perClientBurst; limit() returns 429 with Retry-After: 1 when tokens < 1; sweep() goroutine forgets clients idle > 10 min, ticks every 1 min",
+    "limits": "perClientRate=20 req/s per client, perClientBurst=40 (hardcoded consts, limit.go:12-15; not config-driven)",
+    "note": "429 responses are NOT counted in http_requests_total (limiter sits outside obs.HTTP wrappers); limiter has no metrics of its own"
+   },
+   "source_file": "services/frontend/limit.go",
+   "source_line": 22,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:comp:Server",
+   "level": 2,
+   "service": "frontend",
+   "type": "component",
+   "kind": "service_class",
+   "name": "Server (gRPC client holders + HTTP handlers)",
+   "summary": "Main server struct holding 7 gRPC clients (6 eager + user lazy) and all route handlers",
+   "details": {
+    "class": "Server",
+    "clients": "searchClient (dial srv-search at startup), profileClient (srv-profile), recommendationClient (srv-recommendation), reservationClient (srv-reservation), reviewClient (srv-review), attractionsClient (srv-attractions) - all dialed in Run() before serving, hard error on any dial failure; userClient - dialed lazily on first use via userCli() (server.go:171) so frontend starts even if user service is down",
+    "file": "services/frontend/server.go",
+    "init": "Run() server.go:54; static via go:embed; ListenAndServe or ListenAndServeTLS when TLS env set (certs x509/server_cert.pem, server.go:118)",
+    "note": "no gRPC deadlines set on any client call; ctx = r.Context() only"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 36,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:grpc",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC client stack for all outbound backend calls",
+   "details": {
+    "declared": "v1.56.3 (go.mod, verified)",
+    "running": "built into /opt/hotel/current/bin/frontend; version not separately verified",
+    "use": "gRPC client connections to all backends (dialer.Dial, grpc.WithKeepaliveParams, WithChainUnaryInterceptor)"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:10+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:consul-api",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "hashicorp/consul/api",
+   "summary": "Consul HTTP agent client",
+   "details": {
+    "declared": "v1.26.1 (go.mod; module replace github.com/hashicorp/consul => v1.15.7)",
+    "use": "consul agent client in registry.NewClient (name resolution input, consul:// scheme base)"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:10+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:grpc-consul-resolver",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "mbobakov/grpc-consul-resolver",
+   "summary": "grpc-consul-resolver: consul:// dialing scheme for srv-* lookups",
+   "details": {
+    "declared": "v1.5.3 (go.mod)",
+    "use": "blank import in services/frontend/server.go:24 registers the consul:// gRPC resolver used by every backend dial"
+   },
+   "source_file": "go.mod",
+   "source_line": 11,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:10+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:opentracing",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "opentracing (go + stdlib + otgrpc)",
+   "summary": "OpenTracing middleware/interceptor trio for request tracing",
+   "details": {
+    "declared": "opentracing-go v1.2.0, opentracing-contrib/go-stdlib v1.0.0, grpc-ecosystem/grpc-opentracing v0.0.0-20180507213350 (go.mod)",
+    "use": "HTTP span per request (nethttp.Middleware in tracing/mux.go), client interceptor otgrpc.OpenTracingClientInterceptor in dialer"
+   },
+   "source_file": "go.mod",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:11+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:prometheus-client",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "prometheus/client_golang",
+   "summary": "Prometheus client metrics + /metrics endpoint",
+   "details": {
+    "declared": "v1.17.0 (go.mod)",
+    "use": "metrics: obs.Init registers counters/histograms and serves /metrics on METRICS_PORT (9080) via promhttp"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:11+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:zerolog",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "rs/zerolog",
+   "summary": "Structured logging to stdout (journald)",
+   "details": {
+    "declared": "v1.31.0 (go.mod)",
+    "use": "all application logging (zerolog/log), global level set by tune via LOG_LEVEL, console writer to stdout in obs.Init"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:11+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:dep:jaeger-client",
+   "level": 2,
+   "service": "frontend",
+   "type": "dependency",
+   "kind": "library",
+   "name": "uber/jaeger-client-go",
+   "summary": "Jaeger tracing client",
+   "details": {
+    "declared": "v2.30.0+incompatible (go.mod)",
+    "use": "jaeger tracer init (tracing.Init), probabilistic sampler 1% default, agent reporter UDP"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:10+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /cinema",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /cinema",
+   "summary": "Auth check then nearest cinemas for a hotel",
+   "details": {
+    "flow": "userCli().CheckUser -> attractionsClient.NearbyCinema(hotelId) -> JSON message with cinema count; same auth-no-return quirk",
+    "handler": "cinemaHandler",
+    "method": "any",
+    "params": "username,password (required, query string), hotelId (required)",
+    "path": "/cinema"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 534,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /healthz",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /healthz",
+   "summary": "Liveness endpoint, returns 'ok'",
+   "details": {
+    "handler": "inline closure, no obs.HTTP wrapper (not in the 15 live http_requests series; no trace middleware either - only limiter)",
+    "method": "any",
+    "path": "/healthz",
+    "response": "plain 'ok', always 200"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 106,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:38+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /hotels",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /hotels",
+   "summary": "Hotel search: fans out to search, then reservation (availability) + profile in parallel, returns GeoJSON",
+   "details": {
+    "method": "any (handler ignores r.Method; blackbox probe uses GET)",
+    "path": "/hotels",
+    "handler": "searchHandler",
+    "params": "inDate,outDate (required), lat,lon (required, parsed float32, parse errors ignored), locale (default en)",
+    "flow": "1) searchClient.Nearby (blocking, 500 on err); 2) wg.Add(2): reservationClient.CheckAvailability (CustomerName='', RoomNumber=1) and profileClient.GetProfiles run concurrently; 3) if availability OK and non-empty, keep only available hotels; if availability errored, warn-log and show all nearby; 4) encode geoJSONResponse",
+    "quirk": "no per-call gRPC deadline (ctx from r.Context only); availability errors degrade to full list"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 209,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:27+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /museums",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /museums",
+   "summary": "Auth check then nearest museums for a hotel",
+   "details": {
+    "flow": "userCli().CheckUser -> attractionsClient.NearbyMus(hotelId) -> JSON message with museum count; same auth-no-return quirk",
+    "handler": "museumHandler",
+    "method": "any",
+    "params": "username,password (required, query string), hotelId (required)",
+    "path": "/museums"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 477,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /recommendations",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /recommendations",
+   "summary": "Hotel recommendations by require=dis|rate|price, then profiles; returns GeoJSON",
+   "details": {
+    "method": "any (probe uses GET)",
+    "path": "/recommendations",
+    "handler": "recommendHandler",
+    "params": "lat,lon (required, float64), require in {dis,rate,price} (required, else 400), locale (default en)",
+    "flow": "recommendationClient.GetRecommendations (500 on err) -> profileClient.GetProfiles (500 on err) -> geoJSONResponse",
+    "quirk": "no per-call gRPC deadline"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 313,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:27+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /reservation",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /reservation",
+   "summary": "Reservation (booking) path: auth check + MakeReservation via reservation service",
+   "details": {
+    "flow": "validate params (checkDataFormat YYYY-MM-DD) -> userCli().CheckUser (auth check, result only affects message, does NOT block) -> reservationClient.MakeReservation (CustomerName, HotelId[1], InDate, OutDate, RoomNumber) -> empty HotelId in response means Already reserved; 500 on gRPC error",
+    "handler": "reservationHandler",
+    "method": "any",
+    "params": "inDate,outDate (required, YYYY-MM-DD), hotelId (required), customerName (required), username,password (required, query string), number (optional int, default 0)",
+    "path": "/reservation",
+    "quirks": [
+     "auth failure does not prevent the reservation call (str set but no return, server.go:683-685)",
+     "RoomNumber defaults to 0 when number omitted -> MakeReservation with RoomNumber=0",
+     "no per-call gRPC deadline"
+    ]
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 628,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:38+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /restaurants",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /restaurants",
+   "summary": "Auth check then nearest restaurants for a hotel; auth failure does not stop the fetch",
+   "details": {
+    "flow": "userCli().CheckUser -> attractionsClient.NearbyRest(hotelId) -> JSON message with restaurant count; same auth-no-return quirk",
+    "handler": "restaurantHandler",
+    "method": "any",
+    "params": "username,password (required, query string), hotelId (required)",
+    "path": "/restaurants"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 420,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /review",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /review",
+   "summary": "Auth check then fetch hotel reviews; auth failure does NOT stop the review fetch (quirk)",
+   "details": {
+    "flow": "userCli().CheckUser -> message set on failure but NO return -> reviewClient.GetReviews(hotelId) -> JSON message with review count or Failed. No Reviews.",
+    "method": "any",
+    "params": "username,password (required, query string), hotelId (required)",
+    "path": "/review",
+    "quirk": "wrong credentials still fetch and serve reviews; err checked AFTER response built (server.go:401-411)",
+    "handler": "reviewHandler"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 363,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /user",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /user",
+   "summary": "Login check: forwards username/password (query params) to user service; no session state",
+   "details": {
+    "method": "any",
+    "path": "/user",
+    "handler": "userHandler",
+    "params": "username,password (required, sent in URL query string)",
+    "flow": "s.userCli() (lazy dial srv-user, 503 on dial error) -> userClient.CheckUser -> {\"message\": login success/fail}",
+    "security_note": "password travels in query string -> visible in access logs of any proxy and in browser history; auth is per-request, no tokens",
+    "user_client": "dialed on first use (server.go:171) so frontend can start before user service"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 591,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:27+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:route:GET /",
+   "level": 2,
+   "service": "frontend",
+   "type": "entry_point",
+   "kind": "frontend_page",
+   "name": "GET / (static map page)",
+   "summary": "Serves embedded static content: index.html hotel map page + stylesheets",
+   "details": {
+    "handler": "http.FileServer(embedded fs, go:embed static/*) wrapped by cacheStatic",
+    "method": "GET",
+    "path": "/",
+    "static_files": "services/frontend/static/index.html (map page, loads Google Maps JS from http://maps.google.com/maps/api/js in the browser - third-party call from client, not server) + static/stylesheets/ (main.css per index.html:6)",
+    "wrappers": "obs.HTTP(\"/\") metrics wrapper + cacheStatic (Cache-Control: public, max-age=3600, server.go:758)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 97,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:00:38+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:cfg:config.json",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "/etc/hotel/config.json (shared hotel config)",
+   "summary": "Shared JSON config read at startup: port, IP, consul + jaeger addresses, KnativeDomainName",
+   "details": {
+    "keys_frontend_reads": "FrontendPort, FrontendIP, KnativeDomainName, jaegerAddress, consulAddress (cmd/frontend/main.go:34-41); CLI flags -jaegeraddr and -consuladdr override config values (main.go:39-40); KnativeDomainName empty -> consul://name?healthy=true round_robin dial branch (server.go:200-206)",
+    "live_value": "UNVERIFIED - /etc/hotel/config.json is root-only (Permission denied for monitor); repo snapshot config.json has FrontendPort=5000, KnativeDomainName empty, but no FrontendIP key",
+    "location": "/etc/hotel/config.json (HOTEL_CONFIG env from hotel@.service unit; repo snapshot config.json)",
+    "secret": "n/a (no secrets in this file)"
+   },
+   "source_file": "config.json",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:cfg:frontend.env",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "/etc/hotel/frontend.env (per-service env)",
+   "summary": "Per-service env file (METRICS_PORT, LOG_LEVEL, TLS etc); content secret - unverified",
+   "details": {
+    "env_vars": "HOTEL_CONFIG=/etc/hotel/config.json (systemd unit, verified), EnvironmentFile=/etc/hotel/frontend.env (unit, verified; contents UNVERIFIED - file refused as secret by vpsmon); known tunables read by code: METRICS_PORT (obs.Init - 9080 live per Prometheus target), LOG_LEVEL (tune, default info), GC (tune, default 100), JAEGER_SAMPLE_RATIO (tracing, default 0.01), TLS (tls pkg, default off; when set serves HTTPS from x509/server_cert.pem)",
+    "location": "/etc/hotel/frontend.env + systemd hotel@.service",
+    "secret": "file may contain secret values - values unverified"
+   },
+   "source_file": "deploy/systemd",
+   "source_line": 0,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:ext:google-maps-js",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Google Maps JS API (browser-side)",
+   "summary": "External data feed loaded by the map page in the visitor's browser (not by the server process)",
+   "details": {
+    "host": "maps.google.com",
+    "url": "http://maps.google.com/maps/api/js?sensor=false&callback=initMap (hardcoded in index.html:40)",
+    "note": "BROWSER-side call: the served index.html loads the Google Maps JS API from the visitor's browser; the frontend server itself makes no such request (may be off: only fires when a browser renders the / page)",
+    "waits_for_answer": true
+   },
+   "source_file": "services/frontend/static/index.html",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:03:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:ext:consul-api",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent (service discovery)",
+   "summary": "Outside call: consul agent used to resolve all 7 backend service names (frontend itself is not registered)",
+   "details": {
+    "host": "consul agent at config key consulAddress (repo snapshot value 'consul:8500'; on this host the consul agent runs on vps1:8500 - consul CLI verified live on vps1)",
+    "protocol": "HTTP agent API (consul/api client) consumed by the grpc-consul-resolver to translate srv-search/srv-profile/srv-recommendation/srv-user/srv-review/srv-attractions/srv-reservation into dialable addresses; scheme consul://<addr>/<name>?healthy=true",
+    "timeout": "consul.DefaultConfig() HTTP timeout (20s per consul/api v1.26.1 source; unverified against running binary)",
+    "unverified": "live consulAddress value (config.json root-only)",
+    "waits_for_answer": true
+   },
+   "source_file": "dialer/dialer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:03:36+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:ext:jaeger-agent",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent (trace spans)",
+   "summary": "Outside call: one span per HTTP request + client spans per gRPC call, sent to the jaeger agent (1% default)",
+   "details": {
+    "host": "jaeger agent at config key jaegerAddress (repo snapshot 'jaeger:6831' -> on this deploy mon:6831; live value unverified, config.json root-only)",
+    "protocol": "UDP compact thrift to jaeger agent port 6831; spans flushed every 1s (tracing/tracer.go BufferFlushInterval)",
+    "sampling": "probabilistic 1% default, JAEGER_SAMPLE_RATIO env can raise to 1.0",
+    "waits_for_answer": false
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 28,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:03:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:res:staticFiles",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "file_store",
+   "name": "embedded static content (read-only)",
+   "summary": "Embedded static web assets served on /; read-only, baked into binary",
+   "details": {
+    "bucket": "embedded static/ folder from repo, baked into binary via go:embed (server.go:31); index.html (Google Maps page) + static/stylesheets/main.css (referenced by index.html:6)",
+    "how": "read-only; served via http.FileServer with Cache-Control: public, max-age=3600",
+    "note": "only storage the frontend touches; read, never written at runtime"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 31,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:01:47+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:log:journald",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journalctl -u hotel@frontend",
+   "summary": "App log: zerolog to stdout captured by journald; level LOG_LEVEL (default info)",
+   "details": {
+    "command": "journalctl -u hotel@frontend",
+    "format": "zerolog ConsoleWriter -> stdout -> journald (RFC3339 timestamps, NoColor, fields svc=frontend + caller); level via LOG_LEVEL env (default info, tune/setting.go:32)",
+    "records": "startup (config/jaeger/consul/metrics), gRPC conn dials, per-route Trace lines (SEARCH [lat lon...] etc.), obs.HTTP 'request failed' with route+status for 5xx, panic recoveries",
+    "type": "custom (app configures console writer and level in obs.Init/tune; not journald default)",
+    "path": "/var/log/journal (journald)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:31+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:setting:log-level",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "setting",
+   "name": "LOG_LEVEL / GC / JAEGER_SAMPLE_RATIO env tunables",
+   "summary": "Env-driven tunables: log level, GC percent, tracer sample ratio",
+   "details": {
+    "settings": "LOG_LEVEL (default info; ERROR/DEBUG/TRACE/WARNING accepted), GC percent (default 100), MEMC_TIMEOUT (default 2s - frontend does not create memcache clients, inherited from shared tune pkg), JAEGER_SAMPLE_RATIO (default 0.01)",
+    "where": "read from process env in tune/setting.go, tracing/tracer.go"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 32,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "frontend:setting:systemd",
+   "level": 2,
+   "service": "frontend",
+   "type": "resource",
+   "kind": "setting",
+   "name": "systemd unit hotel@frontend",
+   "summary": "systemd template unit: env, working dir, restart policy, sandbox flags",
+   "details": {
+    "live_check": "systemctl cat hotel@frontend on vps1: Environment=HOTEL_CONFIG=/etc/hotel/config.json, EnvironmentFile=/etc/hotel/%i.env, WorkingDirectory=/opt/hotel/current, User=hotel, Restart=on-failure RestartSec=3, LimitNOFILE=4096, NoNewPrivileges, ProtectSystem=full, PrivateTmp; no ExecStartPre, no drop-ins listed in this unit file",
+    "unit": "/etc/systemd/system/hotel@.service (template, verified live)"
+   },
+   "source_file": "deploy/systemd",
+   "source_line": 0,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:02:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 445,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 444,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 446,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:grpc-consul-resolver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 447,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 448,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 450,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:prometheus-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 449,
+   "src": "svc:frontend",
+   "dst": "frontend:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  },
+  {
+   "id": 427,
+   "src": "frontend:route:GET /",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 426,
+   "src": "frontend:route:GET /",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 425,
+   "src": "frontend:route:GET /",
+   "dst": "frontend:comp:rateLimiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 441,
+   "src": "frontend:route:GET /cinema",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 442,
+   "src": "frontend:route:GET /cinema",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 424,
+   "src": "frontend:route:GET /hotels",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:41+00:00"
+  },
+  {
+   "id": 423,
+   "src": "frontend:route:GET /hotels",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:41+00:00"
+  },
+  {
+   "id": 421,
+   "src": "frontend:route:GET /hotels",
+   "dst": "frontend:comp:rateLimiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:41+00:00"
+  },
+  {
+   "id": 422,
+   "src": "frontend:route:GET /hotels",
+   "dst": "frontend:comp:tracedMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:41+00:00"
+  },
+  {
+   "id": 439,
+   "src": "frontend:route:GET /museums",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 440,
+   "src": "frontend:route:GET /museums",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 430,
+   "src": "frontend:route:GET /reservation",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 429,
+   "src": "frontend:route:GET /reservation",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 428,
+   "src": "frontend:route:GET /reservation",
+   "dst": "frontend:comp:rateLimiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 431,
+   "src": "frontend:route:GET /reservation",
+   "dst": "frontend:comp:tracedMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 437,
+   "src": "frontend:route:GET /restaurants",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 438,
+   "src": "frontend:route:GET /restaurants",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 435,
+   "src": "frontend:route:GET /review",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 436,
+   "src": "frontend:route:GET /review",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 432,
+   "src": "frontend:route:GET /user",
+   "dst": "frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 433,
+   "src": "frontend:route:GET /user",
+   "dst": "frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 434,
+   "src": "frontend:route:GET /user",
+   "dst": "frontend:comp:rateLimiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T01:01:42+00:00"
+  },
+  {
+   "id": 451,
+   "src": "frontend:comp:dialer",
+   "dst": "frontend:ext:consul-api",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "how": "consul HTTP agent API via grpc-consul-resolver (name resolution for all 7 srv-* dials)"
+   },
+   "updated_at": "2026-12-03T01:03:36+00:00"
+  },
+  {
+   "id": 452,
+   "src": "frontend:comp:tracedMux",
+   "dst": "frontend:ext:jaeger-agent",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "how": "UDP 6831, 1% probabilistic sampling by default (JAEGER_SAMPLE_RATIO)",
+    "waits_for_answer": false
+   },
+   "updated_at": "2026-12-03T01:03:36+00:00"
+  },
+  {
+   "id": 453,
+   "src": "frontend:route:GET /",
+   "dst": "frontend:ext:google-maps-js",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "how": "browser-side script include; server makes no request to it",
+    "note": "may be off: only fires when a browser renders the / page"
+   },
+   "updated_at": "2026-12-03T01:03:36+00:00"
+  },
+  {
+   "id": 443,
+   "src": "svc:frontend",
+   "dst": "frontend:log:journald",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T01:02:31+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "10 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "5 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "7 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}
