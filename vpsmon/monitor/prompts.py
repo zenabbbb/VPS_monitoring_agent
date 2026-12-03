@@ -46,6 +46,8 @@ does not exist.
 {system_map}
 
 ## Level 2 service maps (read one with graph_query action=service_map)
+The most detailed guide to each service: its parts, settings and code locations (file:line). Read the map of every
+service involved before opening code.
 {l2_index}
 
 ## Cheatsheet (notes from earlier investigations; read one with cheatsheet_search)
@@ -100,7 +102,10 @@ Step 1 - Understand the trigger
 
 Step 2 - Read the memory
   Goal: know where to look.
-  Action: run graph_query action=service_map for each service involved, and cheatsheet_search for the symptom.
+  Action: before writing hypotheses, read the Level 2 service map (graph_query action=service_map) of every service
+  in the trigger and of the services it calls. Each map lists the service's parts with their host, port, settings,
+  what they do, and their place in the code (file:line). Use it to pick where to look and go straight to those
+  lines. Then cheatsheet_search for the symptom.
   Read the system map and these notes first. They were written by another agent and are
   sometimes wrong and might be incomplete: confirm anything you rely on with a command, a query or the code. If the
   map does not cover the part you need, go to the code and the server directly, and say in the report when the map
