@@ -126,13 +126,15 @@ def definitions(has_search: bool = True) -> list[dict]:
     ]
     if has_search:
         defs.insert(defs.index(next(d for d in defs if d["function"]["name"] == "web_fetch")), base._fn(
-            "web_search", f"Search forums for an error message other people hit (at most {forums.MAX_SEARCHES} "
-            "searches per investigation). Give the exact error text; names, IPs, paths and ids are removed before "
-            "it is sent. With package, vpsmon also searches that library's own repository and bug tracker. Results "
+            "web_search", f"Search forums for an error message other people hit, or for how a product or setting "
+            f"behaves (at most {forums.MAX_SEARCHES} searches per investigation). Give the exact error text, or a "
+            "short question such as 'redis maxmemory policy default'; names, IPs, paths and ids are removed "
+            "before it is sent. With package, vpsmon also searches that library's own repository and bug tracker. Results "
             "are hints, never evidence.",
-            {"error": {**S, "description": "the error message as it appears in the log"},
+            {"error": {**S, "description": "the error message as it appears in the log, or a short question "
+                       "about how a product or setting behaves"},
              "package": {**S, "description": "the library or program the error comes from, e.g. django, celery, "
-                         "sequelize, nginx"},
+                         "sequelize, postgres"},
              "ecosystem": {"type": "string", "enum": ["python", "node"]},
              "version": {**S, "description": "its installed version, if known"}}, ["error"]))
     return defs
