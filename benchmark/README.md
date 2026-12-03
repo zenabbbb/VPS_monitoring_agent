@@ -91,10 +91,38 @@ capacity-key mismatch in `services/reservation/server.go` (memcache path vs Mong
   never wrote, searched or used the name; every finding cites evidence from these servers and this code.
 - B and C9 were found from customer questions that name the symptom.
 
+## No-memory run (B2-nomem, stopped early)
+
+Same servers and release, vpsmon memory wiped and not rebuilt (no L1 graph, no L2 maps, no summaries, no
+system.md). Code copy, playbooks, prompt and tools unchanged; the start-of-investigation snapshot (uptime, free, df,
+top 8 processes) is part of vpsmon and stays. Stopped after 4 investigations, by choice, to run a fairer
+side-by-side test instead.
+
+| Inv | Trigger | Result | Tokens | Calls | Minutes |
+|---|---|---|---|---|---|
+| 1 | alerts: ActionFailuresHigh x2, HighLatency x2, PanicsDetected | C8 full (incl. the Consul 429 limit) + A full | 511,203 | 113 | 29.3 |
+| 2 | question: cheapest hotels | B full | 102,878 | 32 | 2.7 |
+| 3 | alerts: outage caused by our frontend restart | noise (restart + C8 + A) | 341,101 | 81 | 12.2 |
+| 4 | question: full hotels | stopped before an answer | 223,767 | 51 | 7.5 |
+
+Not a fair comparison with B2: the first alerts here were 4 minutes old (2 hours in B2), the warm-up was shorter,
+and the laptop slept 18:23-18:56 (VMs paused, clocks reset after). Only bug B (a pure code bug) compares well:
+B2 120k tokens / 2 min, no memory 103k / 2.7 min.
+
+How it finds code without a map: names in the alert or question match folder names (`services/<name>/`),
+logs print file:line and method names, and `ls`, `systemctl` and `journalctl` find the log locations.
+
+## Side-by-side run (SBS, in progress)
+
+Two vpsmon copies on mon at the same time on the same live system: `vpsmon` with the B2 memory (investigations and
+cheatsheet notes removed) and `vpsmon2` with none. Alertmanager sends every alert to both; every question goes to both
+at the same moment. Answer key: `results/SBS/answer-key.md`. Script: `scripts/sbs.sh`. Results will be added here.
+
 ## Files
 
 - `results/B1`, `results/B2`: answer keys, memory build runs (`build-run.json`: every tool call and result),
   every investigation (`invs/inv-N.json`: every tool call, result, message and the final report), memory exports
   (`memory/MEMORY.md`), and the scripts' own logs.
 - `results/timeline.log`: the whole day, timestamped.
-- `scripts/`: the harness (`build2.sh` is the B2 run). Secret values in the data were replaced with `[REDACTED]`.
+- `results/B2-nomem`: the no-memory run (answer key, run log, 4 investigations).
+- `scripts/`: the harness (`build2.sh` is the B2 run, `nomem.sh` the no-memory run, `sbs.sh` the side-by-side run). Secret values in the data were replaced with `[REDACTED]`.
