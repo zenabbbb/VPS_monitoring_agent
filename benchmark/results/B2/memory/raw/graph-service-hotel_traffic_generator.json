@@ -1,0 +1,384 @@
+{
+ "markdown": "# Service hotel traffic generator (Level 2)\n\nBackground load generator on mon: 8 threads drive a DeathStarBench mixed workload (search/recommend/login/reserve + web noise) at 15 RPS against http://vps1, plus login->search->reserve journeys every 10 s; counts every action, failure and latency in memory and serves it at :9300/metrics for Prometheus job 'traffic'.\n\n- code_folder: none (third-party); deploy_path: /opt/hotel-traffic/hotel-traffic.py (python3, standalone file on mon, not in repo), unit hotel-traffic.service, user traffic, Restart=on-failure; language: Python 3 (stdlib only); runs_on: mon; entry_point: yes (metrics listener :9300; generates load, no…\n\n## Entry points\n### listener\n- **metrics listener :9300** `hotel-traffic:listener:9300` [/opt/hotel-traffic/hotel-traffic.py:192]: ThreadingHTTPServer on 0.0.0.0:9300; GET /metrics returns Prometheus text format, all other paths 404\n  - bind: 0.0.0.0; port: 9300; port_env: METRICS_PORT; handler: Metrics (BaseHTTPRequestHandler), class at line 161, serve_forever at line 192; paths: {\"/metrics\": \"200 text/plain Prometheus counters (sim_actions_total, sim_action_failures_total, sim_action_latency_seconds_sum)\", \"other\": \"404\"}; access…\n\n## Components\n### module\n- **HTTP call + counter** `hotel-traffic:comp:call` [/opt/hotel-traffic/hotel-traffic.py:35]: builds URL, times the request (TIMEOUT=10s), records action count, latency sum, and failure reason in memory\n  - records: [\"actions[action] -> count\", \"latency_sum[action] -> sum of seconds\", \"failures[(action,reason)] -> count\"]; failure_reasons: http_<code> (e.g. http_404/http_500), timeout, connectionrefused, urlopenerror (type(e).__name__.lower()); storage: in-memory only (no file/DB), exposed via /metrics…\n- **mixed workload dispatcher** `hotel-traffic:comp:mixed` [/opt/hotel-traffic/hotel-traffic.py:121]: per-visitor pick: 60% search, 39% recommend, 0.5% login, 0.5% reserve, +3% abandoned +2% bot noise\n  - called_by: each of WORKERS=8 worker threads; gap = WORKERS/RATE s between actions (line 143); sub_actions: {\"search\": \"GET /hotels (inDate/outDate/lat/lon)\", \"recommend\": \"GET /recommendations (require=dis|rate|price, lat/lon)\", \"login\": \"POST /user (Cornell_i / i*10)\", \"reserve\": \"POST /reservation…\n  - uses: hotel frontend (load target) (call)\n- **user journeys thread** `hotel-traffic:comp:journeys` [/opt/hotel-traffic/hotel-traffic.py:152]: every JOURNEY_EVERY_S (10s default): login → search → reserve (search/reserve skipped if login fails)\n  - loop: sleep JOURNEY_EVERY_S, then login; if login ok: search then reserve; default: JOURNEY_EVERY_S=10 (not overridden in unit); actions: [\"login→POST /user\", \"search→GET /hotels\", \"reserve→POST /reservation\"]\n  - uses: hotel frontend (load target) (call)\n\n## Resources\n### config_file\n- **hotel-traffic.service (systemd unit)** `hotel-traffic:cfg:service` [/etc/systemd/system/hotel-traffic.service:1]: systemd unit; the only config file (no includes, no drop-ins, no EnvironmentFile)\n  - path: /etc/systemd/system/hotel-traffic.service; user: traffic; restart: on-failure; execstart: /usr/bin/python3 /opt/hotel-traffic/hotel-traffic.py; env: [\"HOTEL_URL=http://vps1\", \"TRAFFIC_RPS=15\", \"METRICS_PORT=9300\"]; includes: none (verified: no .d/ drop-in dir, no EnvironmentFile, After=network…\n\n### external_api\n- **hotel frontend (load target)** `hotel-traffic:api:frontend` [/opt/hotel-traffic/hotel-traffic.py:14]: the HTTP API the generator load-tests; BASE http://vps1 → nginx:80 → frontend:5000\n  - host: vps1; target_service: hotel frontend; via: nginx:80 (forwarded to frontend:5000); env: HOTEL_URL; paths_hit: [\"/hotels\", \"/recommendations\", \"/user\", \"/reservation\", \"/wp-login.php\", \"/.env\", \"/admin\", \"/xmlrpc.php\", \"/robots.txt\", \"/favicon.ico\"]; user_agents: hotel-traffic/1.0 (mixed workloa…\n\n### log_source\n- **journald (hotel-traffic)** `hotel-traffic:log:journald` [/etc/systemd/system/hotel-traffic.service]: only log sink; captures stderr (crash tracebacks) + systemd start/stop; silent in normal operation\n  - command: journalctl -u hotel-traffic; format: journald plain (no structured app logging); default_or_custom: default — systemd routes stdout/stderr to journald; the script prints nothing and suppresses the HTTP access log (log_message no-op, line 184), so normal operation produces no log lines; note…\n\n### setting\n- **HOTEL_URL** `hotel-traffic:set:HOTEL_URL` [/etc/systemd/system/hotel-traffic.service:9]: base URL the generator load-tests; http://vps1 (port 80 = nginx, forwarded to frontend:5000)\n  - set_in: hotel-traffic.service [Service] Environment; value: http://vps1 (non-secret); code_default: http://vps1; effect: BASE for every generated request (line 14)\n- **METRICS_PORT** `hotel-traffic:set:METRICS_PORT` [/etc/systemd/system/hotel-traffic.service:11]: port for the in-process /metrics listener\n  - set_in: hotel-traffic.service [Service] Environment; value: 9300 (non-secret); code_default: 9300; effect: ThreadingHTTPServer bind (line 192)\n- **TRAFFIC_RPS** `hotel-traffic:set:TRAFFIC_RPS` [/etc/systemd/system/hotel-traffic.service:10]: target sustained request rate (requests/sec) across all workers\n  - set_in: hotel-traffic.service [Service] Environment; value: 15 (non-secret); code_default: 15; effect: RATE (line 15); each worker sleeps WORKERS/RATE s between actions\n",
+ "nodes": [
+  {
+   "id": "hotel-traffic:comp:call",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "component",
+   "kind": "module",
+   "name": "HTTP call + counter",
+   "summary": "builds URL, times the request (TIMEOUT=10s), records action count, latency sum, and failure reason in memory",
+   "details": {
+    "records": [
+     "actions[action] -> count",
+     "latency_sum[action] -> sum of seconds",
+     "failures[(action,reason)] -> count"
+    ],
+    "failure_reasons": "http_<code> (e.g. http_404/http_500), timeout, connectionrefused, urlopenerror (type(e).__name__.lower())",
+    "storage": "in-memory only (no file/DB), exposed via /metrics",
+    "note": "impatient()/bot() swallow errors and are counted as ok (web noise), never as failures"
+   },
+   "source_file": "/opt/hotel-traffic/hotel-traffic.py",
+   "source_line": 35,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:comp:mixed",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "component",
+   "kind": "module",
+   "name": "mixed workload dispatcher",
+   "summary": "per-visitor pick: 60% search, 39% recommend, 0.5% login, 0.5% reserve, +3% abandoned +2% bot noise",
+   "details": {
+    "called_by": "each of WORKERS=8 worker threads; gap = WORKERS/RATE s between actions (line 143)",
+    "sub_actions": {
+     "search": "GET /hotels (inDate/outDate/lat/lon)",
+     "recommend": "GET /recommendations (require=dis|rate|price, lat/lon)",
+     "login": "POST /user (Cornell_i / i*10)",
+     "reserve": "POST /reservation (hotelId 1-80, user, dates)"
+    },
+    "noise": {
+     "impatient": "~3% give up after 30 ms (counted as 'abandoned', not a failure)",
+     "bot": "~2% scanner/broken-link 4xx (counted as 'bot')"
+    },
+    "code_defaults": {
+     "TRAFFIC_WORKERS": 8,
+     "JOURNEY_EVERY_S": 10,
+     "TIMEOUT": 10
+    }
+   },
+   "source_file": "/opt/hotel-traffic/hotel-traffic.py",
+   "source_line": 121,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:comp:journeys",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "component",
+   "kind": "module",
+   "name": "user journeys thread",
+   "summary": "every JOURNEY_EVERY_S (10s default): login → search → reserve (search/reserve skipped if login fails)",
+   "details": {
+    "loop": "sleep JOURNEY_EVERY_S, then login; if login ok: search then reserve",
+    "default": "JOURNEY_EVERY_S=10 (not overridden in unit)",
+    "actions": [
+     "login→POST /user",
+     "search→GET /hotels",
+     "reserve→POST /reservation"
+    ]
+   },
+   "source_file": "/opt/hotel-traffic/hotel-traffic.py",
+   "source_line": 152,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:listener:9300",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "entry_point",
+   "kind": "listener",
+   "name": "metrics listener :9300",
+   "summary": "ThreadingHTTPServer on 0.0.0.0:9300; GET /metrics returns Prometheus text format, all other paths 404",
+   "details": {
+    "bind": "0.0.0.0",
+    "port": 9300,
+    "port_env": "METRICS_PORT",
+    "handler": "Metrics (BaseHTTPRequestHandler), class at line 161, serve_forever at line 192",
+    "paths": {
+     "/metrics": "200 text/plain Prometheus counters (sim_actions_total, sim_action_failures_total, sim_action_latency_seconds_sum)",
+     "other": "404"
+    },
+    "access_log": "suppressed — log_message overridden to no-op (line 184)",
+    "scraped_by": "prometheus job 'traffic' localhost:9300"
+   },
+   "source_file": "/opt/hotel-traffic/hotel-traffic.py",
+   "source_line": 192,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:32+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:cfg:service",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "hotel-traffic.service (systemd unit)",
+   "summary": "systemd unit; the only config file (no includes, no drop-ins, no EnvironmentFile)",
+   "details": {
+    "path": "/etc/systemd/system/hotel-traffic.service",
+    "user": "traffic",
+    "restart": "on-failure",
+    "execstart": "/usr/bin/python3 /opt/hotel-traffic/hotel-traffic.py",
+    "env": [
+     "HOTEL_URL=http://vps1",
+     "TRAFFIC_RPS=15",
+     "METRICS_PORT=9300"
+    ],
+    "includes": "none (verified: no .d/ drop-in dir, no EnvironmentFile, After=network-online.target only)",
+    "script": "/opt/hotel-traffic/hotel-traffic.py (standalone file on mon, NOT in the repo; Python 3 stdlib only)"
+   },
+   "source_file": "/etc/systemd/system/hotel-traffic.service",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:32+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:api:frontend",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "hotel frontend (load target)",
+   "summary": "the HTTP API the generator load-tests; BASE http://vps1 → nginx:80 → frontend:5000",
+   "details": {
+    "host": "vps1",
+    "target_service": "hotel frontend",
+    "via": "nginx:80 (forwarded to frontend:5000)",
+    "env": "HOTEL_URL",
+    "paths_hit": [
+     "/hotels",
+     "/recommendations",
+     "/user",
+     "/reservation",
+     "/wp-login.php",
+     "/.env",
+     "/admin",
+     "/xmlrpc.php",
+     "/robots.txt",
+     "/favicon.ico"
+    ],
+    "user_agents": "hotel-traffic/1.0 (mixed workload); scanner/python-requests/curl + mobile UA (bot + abandoned noise)",
+    "timeout_s": 10
+   },
+   "source_file": "/opt/hotel-traffic/hotel-traffic.py",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:log:journald",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald (hotel-traffic)",
+   "summary": "only log sink; captures stderr (crash tracebacks) + systemd start/stop; silent in normal operation",
+   "details": {
+    "command": "journalctl -u hotel-traffic",
+    "format": "journald plain (no structured app logging)",
+    "default_or_custom": "default — systemd routes stdout/stderr to journald; the script prints nothing and suppresses the HTTP access log (log_message no-op, line 184), so normal operation produces no log lines",
+    "note": "per-request and per-failure detail is in Prometheus metrics (job 'traffic'), not in logs"
+   },
+   "source_file": "/etc/systemd/system/hotel-traffic.service",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:set:HOTEL_URL",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "resource",
+   "kind": "setting",
+   "name": "HOTEL_URL",
+   "summary": "base URL the generator load-tests; http://vps1 (port 80 = nginx, forwarded to frontend:5000)",
+   "details": {
+    "set_in": "hotel-traffic.service [Service] Environment",
+    "value": "http://vps1 (non-secret)",
+    "code_default": "http://vps1",
+    "effect": "BASE for every generated request (line 14)"
+   },
+   "source_file": "/etc/systemd/system/hotel-traffic.service",
+   "source_line": 9,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:set:METRICS_PORT",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "resource",
+   "kind": "setting",
+   "name": "METRICS_PORT",
+   "summary": "port for the in-process /metrics listener",
+   "details": {
+    "set_in": "hotel-traffic.service [Service] Environment",
+    "value": "9300 (non-secret)",
+    "code_default": "9300",
+    "effect": "ThreadingHTTPServer bind (line 192)"
+   },
+   "source_file": "/etc/systemd/system/hotel-traffic.service",
+   "source_line": 11,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-traffic:set:TRAFFIC_RPS",
+   "level": 2,
+   "service": "hotel traffic generator",
+   "type": "resource",
+   "kind": "setting",
+   "name": "TRAFFIC_RPS",
+   "summary": "target sustained request rate (requests/sec) across all workers",
+   "details": {
+    "set_in": "hotel-traffic.service [Service] Environment",
+    "value": "15 (non-secret)",
+    "code_default": "15",
+    "effect": "RATE (line 15); each worker sleeps WORKERS/RATE s between actions"
+   },
+   "source_file": "/etc/systemd/system/hotel-traffic.service",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:21:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 454,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:comp:call",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 453,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:comp:journeys",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 452,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:comp:mixed",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 451,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:listener:9300",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 462,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:api:frontend",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:51+00:00"
+  },
+  {
+   "id": 455,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:cfg:service",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 456,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:set:HOTEL_URL",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 458,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:set:METRICS_PORT",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 457,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:set:TRAFFIC_RPS",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 461,
+   "src": "hotel-traffic:comp:journeys",
+   "dst": "hotel-traffic:api:frontend",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 460,
+   "src": "hotel-traffic:comp:mixed",
+   "dst": "hotel-traffic:api:frontend",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  },
+  {
+   "id": 459,
+   "src": "svc:hotel-traffic",
+   "dst": "hotel-traffic:log:journald",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T11:21:46+00:00"
+  }
+ ],
+ "questions": null
+}

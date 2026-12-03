@@ -1,0 +1,1191 @@
+{
+ "markdown": "# Service hotel frontend (Level 2)\n\nEdge HTTP gateway (vps1) behind nginx: 10 routes; stateless aggregator calling 7 hotel gRPC services via consul resolver; per-client rate limit; embedded static web UI; logs to journald (zerolog), metrics :9080.\n\n- code_folder: cmd/frontend; deploy_path: /opt/hotel/current/bin/frontend (systemd unit hotel@frontend on vps1); language: Go (net/http + gRPC clients via grpc-consul-resolver); entry_point: yes; http_port: 5000; metrics_port: 9080; logs: [\"journalctl -u hotel@frontend (zerolog JSON to stdout, LOG_LEV…\n\n## Entry points\n### backend_route\n- **GET / (static web UI)** `hotel-frontend:route:/` [services/frontend/server.go:97]: Serves embedded static frontend (index.html Google-Maps UI + stylesheets); browser then calls /hotels\n  - method: GET (any); path: /; handler: http.FileServer(http.FS(staticContent)) wrapped by cacheStatic (Cache-Control: public, max-age=3600); serves: go:embed static/* = static/index.html (Google Maps, loads Google Maps JS from maps.google.com browser-side, hardcodes /hotels?inDate=...&outDate=...&lat=…\n  - passes through: frontend.Server, per-client rate limiter, tracing.TracedServeMux\n  - uses: embedded static content (read)\n- **GET /cinema** `hotel-frontend:route:/cinema` [services/frontend/server.go:534]: Auth-gated nearby cinemas; calls user.CheckUser then attractions.NearbyCinema\n  - method: GET; path: /cinema; handler: s.cinemaHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyCinema -> message {\"message\": \"Have cinemas = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /healthz** `hotel-frontend:route:/healthz` [services/frontend/server.go:106]: HTTP health check; returns \"ok\"\n  - method: GET; path: /healthz; handler: inline (w.Write([]byte(\"ok\"))); note: Not wrapped by obs.HTTP (no metrics); returns 200 always\n  - passes through: frontend.Server\n- **GET /hotels** `hotel-frontend:route:/hotels` [services/frontend/server.go:209]: Search hotels by lat/lon+dates; calls search, then availability + profiles in parallel\n  - method: GET; path: /hotels; handler: s.searchHandler; params: inDate, outDate, lat, lon (required), locale (default en); flow: search.Nearby -> then reservation.CheckAvailability AND profile.GetProfiles in parallel (sync.WaitGroup) -> filter hotels to available -> geoJSON response; note: If CheckAva…\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /museums** `hotel-frontend:route:/museums` [services/frontend/server.go:477]: Auth-gated nearby museums; calls user.CheckUser then attractions.NearbyMus\n  - method: GET; path: /museums; handler: s.museumHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyMus -> message {\"message\": \"Have museums = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /recommendations** `hotel-frontend:route:/recommendations` [services/frontend/server.go:313]: Recommend hotels by lat/lon + criterion (dis/rate/price); calls recommendation then profiles\n  - method: GET; path: /recommendations; handler: s.recommendHandler; params: lat, lon (required), require in {dis,rate,price} (required), locale (default en); flow: recommendation.GetRecommendations -> profile.GetProfiles -> geoJSON response\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /reservation** `hotel-frontend:route:/reservation` [services/frontend/server.go:628]: Make a booking; auth gate then reservation.MakeReservation\n  - method: GET; path: /reservation; handler: s.reservationHandler; params: inDate, outDate (YYYY-MM-DD), hotelId, customerName, username, password (required), number (optional rooms); flow: userCli().CheckUser -> reservation.MakeReservation -> message {\"message\": \"Reserve successfully!\" | \"Failed. Alre…\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /restaurants** `hotel-frontend:route:/restaurants` [services/frontend/server.go:420]: Auth-gated nearby restaurants; calls user.CheckUser then attractions.NearbyRest\n  - method: GET; path: /restaurants; handler: s.restaurantHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyRest -> message {\"message\": \"Have restaurants = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /review** `hotel-frontend:route:/review` [services/frontend/server.go:363]: Auth-gated hotel reviews; calls user.CheckUser then review.GetReviews\n  - method: GET; path: /review; handler: s.reviewHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> review.GetReviews -> message {\"message\": \"Have reviews = N\"}\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /user (login check)** `hotel-frontend:route:/user` [services/frontend/server.go:591]: Username/password login gate; calls user.CheckUser\n  - method: GET; path: /user; handler: s.userHandler; params: username, password (required); flow: userCli().CheckUser -> message {\"message\": \"Login successfully!\" | \"Failed...\"}; note: Login path; password in query string\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n\n## Components\n### client\n- **dialer (gRPC via consul resolver)** `hotel-frontend:comp:dialer` [dialer/dialer.go:34]: gRPC client factory: consul:// resolver, tracing interceptor, keepalive, optional LB/TLS\n  - how: dialer.Dial(\"consul://<consulAddr>/<name>...\", WithTracer); keepalive: client keepalive 120s; load_balancing: round_robin via WithBalancer (only when KnativeDns empty); note: two modes: if KnativeDns set -> consul://consulAddr/name.domain; else consul://consulAddr/name?healthy=true with round_r…\n  - uses: Consul (service discovery + LB) (call)\n- **registry.Client (consul)** `hotel-frontend:comp:registry` [registry/registry.go:26]: Consul API client handle used for client-side round-robin load balancing\n  - how: registry.NewClient(consulAddr) -> consul.API client; role: used as load balancer source (Dial WithBalancer) for consul:// resolver; frontend does NOT register itself (no Register call in frontend code); note: registry.Client only provides the consul API handle for client-side LB\n\n### middleware\n- **obs.HTTP (metrics + panic recovery)** `hotel-frontend:comp:obsHTTP` [obs/interceptors.go:86]: Shared obs.HTTP wrapper: per-route metrics, panic recovery, failure logging (service=frontend)\n  - covers: every business route (each wrapped individually in Run); logs: logs route+status on >=500; recovers panics -> 500; metrics: http_requests_total{service,route,code}, http_request_duration_seconds, http_response_size_bytes, requests_in_flight{kind=http}, app_panics_total; note: /healthz and st…\n- **per-client rate limiter** `hotel-frontend:comp:limiter` [services/frontend/limit.go:22]: Per-client token-bucket rate limiter (20 rps avg / 40 burst) in front of the whole mux\n  - covers: all HTTP routes (outermost handler); how: newLimiter().limit(mux) wraps the whole mux; purpose: anti-bot: 429 with Retry-After:1 when exceeded; rate: per-client (by RemoteAddr IP) token bucket, 20 req/s avg, burst 40 (constants in limit.go); sweep: forgets clients idle 10 min, runs every min…\n- **tracing.TracedServeMux** `hotel-frontend:comp:tracingMux` [tracing/mux.go:24]: ServeMux that starts an HTTP server span per route (opentracing/jaeger)\n  - covers: all routes via TracedServeMux (wraps each Handle); how: nethttp.Middleware with operation name \"HTTP <method> <pattern>\"; library: opentracing-contrib/go-stdlib nethttp\n  - uses: Jaeger (tracing spans) (publish)\n\n### service_class\n- **frontend.Server** `hotel-frontend:comp:Server` [services/frontend/server.go:36]: Main HTTP server: owns all 7 gRPC clients, builds mux + middleware, serves HTTP (optionally TLS)\n  - fields: searchClient, profileClient, recommendationClient, userClient, reviewClient, attractionsClient, reservationClient, KnativeDns, IpAddr, ConsulAddr, Port, Tracer, Registry; init: Run() inits 6 gRPC clients eagerly (search, profile, recommendation, reservation, review, attractions); user client…\n\n## Resources\n### config_file\n- **config.json (main config)** `hotel-frontend:cfg:config.json` [cmd/frontend/main.go:23]: Main service config (JSON map) read at startup\n  - keys: FrontendPort, FrontendIP, KnativeDomainName, jaegerAddress, consulAddress; note: value unreadable (root:hotel 0640, monitor user denied); keys verified from cmd/frontend/main.go; path: /etc/hotel/config.json; read_by: main.go via obs.ConfigPath() ($HOTEL_CONFIG); parsed as map[string]string\n- **frontend.env (env file)** `hotel-frontend:cfg:frontend.env` [/etc/systemd/system/hotel@.service:9]: Environment file: log level, GC, metrics port, TLS, jaeger sample ratio\n  - env_vars: LOG_LEVEL (default info), GC (default 100), METRICS_PORT (default none -> no listener; live 9080), JAEGER_SAMPLE_RATIO (default 0.01), TLS (default off), MEMC_TIMEOUT (default 2s), DSB_GRPC_NETWORK (unused in frontend, registry.getLocalIP only); note: file unreadable (looks like secret to …\n- **hotel@frontend.service (systemd unit)** `hotel-frontend:cfg:unit` [/etc/systemd/system/hotel@.service:1]: systemd template unit: sets HOTEL_CONFIG, env file, working dir, restart policy\n  - effective: HOTEL_CONFIG=/etc/hotel/config.json, EnvironmentFile=/etc/hotel/frontend.env, WorkingDirectory=/opt/hotel/current, User/Group=hotel, Restart=on-failure RestartSec=3, TimeoutStopSec=10, NoNewPrivileges, ProtectSystem=full; note: values verified (unit readable); path: /etc/systemd/system/ho…\n\n### external_api\n- **Consul (service discovery + LB)** `hotel-frontend:api:consul` [dialer/dialer.go:34]: Consul HTTP API for service discovery / client-side load balancing\n  - host: vps1:8500; how: grpc-consul-resolver consul:// + registry.Client round_robin balancer; role: service discovery: resolve srv-* names to addresses; client-side LB; target_service: svc:consul\n- **Jaeger (tracing spans)** `hotel-frontend:api:jaeger` [tracing/tracer.go:34]: Jaeger agent UDP reporter for distributed-trace spans\n  - host: mon (10.97.0.215):6831/udp; how: jaeger-client-go UDP reporter, span buffer flush 1s; sample: JAEGER_SAMPLE_RATIO env (default 0.01); target_service: svc:jaeger\n\n### file_store\n- **embedded static content** `hotel-frontend:file:static` [services/frontend/server.go:31]: Static web UI embedded via go:embed (index.html + CSS), served from memory\n  - functions: http.FileServer(http.FS(staticContent)) in server.go Run (line 60-63, 97); note: no writes at runtime; no persistence. Service is stateless otherwise.; path: repo: services/frontend/static/* (embedded at build time); served from in-memory embed.FS; serves: index.html, stylesheets/main.css\n\n### log_source\n- **journald (zerolog)** `hotel-frontend:log:journald` [obs/metrics.go:88]: Service log: zerolog JSON to stdout, captured by systemd journald\n  - default: stdout (journald); format: zerolog JSON with svc=frontend, timestamp, caller; note: default setup; LOG_LEVEL from frontend.env (unverified value). No custom log file.; path: journalctl -u hotel@frontend\n\n### setting\n- **KnativeDomainName (dial mode switch)** `hotel-frontend:set:knative` [services/frontend/server.go:196]: Switches gRPC dialing between consul DNS suffix mode and healthy+round_robin mode\n  - effect: if non-empty, dials consul://consulAddr/name.domain (per-service DNS suffix); if empty, dials consul://consulAddr/name?healthy=true with round_robin LB. Unverified which mode is live.; name: KnativeDomainName; set_in: /etc/hotel/config.json (read main.go:36)\n\n## Dependencies\n### framework\n- **google.golang.org/grpc** `hotel-frontend:dep:grpc` [go.mod:19]: gRPC client (outgoing calls to 7 services)\n  - declared: v1.56.3 (go.mod); role: HTTP client conn to 7 services, keepalive, insecure by default\n- **hashicorp/consul/api** `hotel-frontend:dep:consul-api` [go.mod:10]: Consul Go API client (client-side load balancer source)\n  - declared: v1.26.1 (go.mod; consul replaced to v1.15.7); role: consul API client for LB (registry.Client)\n- **mbobakov/grpc-consul-resolver** `hotel-frontend:dep:grpc-consul-resolver` [go.mod:11]: Consul-based gRPC name resolver (service discovery)\n  - declared: v1.5.3 (go.mod); role: resolves consul://<consul>/<name> to backend addresses\n- **opentracing + jaeger-client-go** `hotel-frontend:dep:jaeger` [go.mod:16]: Distributed tracing: opentracing/jaeger spans over HTTP + gRPC\n  - declared: opentracing v1.2.0 + jaeger-client-go v2.30.0 + go-stdlib v1.0.0 (go.mod); role: HTTP server spans (tracing.TracedServeMux) + client spans (otgrpc); UDP reporter to jaegerAddress\n- **prometheus/client_golang** `hotel-frontend:dep:prometheus-client` [go.mod:14]: Prometheus client: exposes /metrics on METRICS_PORT\n  - declared: v1.17.0 (go.mod); role: obs/metrics.go registers http_requests_total, http_request_duration_seconds, http_response_size_bytes, requests_in_flight, app_panics_total, app_log_messages_total, build_info; exposed at METRICS_PORT\n- **rs/zerolog** `hotel-frontend:dep:zerolog` [go.mod:15]: Structured JSON logging (obs.Init sets global logger to stdout)\n  - declared: v1.31.0 (go.mod); role: structured logging to stdout (captured by journald)\n",
+ "nodes": [
+  {
+   "id": "hotel-frontend:comp:dialer",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "component",
+   "kind": "client",
+   "name": "dialer (gRPC via consul resolver)",
+   "summary": "gRPC client factory: consul:// resolver, tracing interceptor, keepalive, optional LB/TLS",
+   "details": {
+    "how": "dialer.Dial(\"consul://<consulAddr>/<name>...\", WithTracer)",
+    "keepalive": "client keepalive 120s",
+    "load_balancing": "round_robin via WithBalancer (only when KnativeDns empty)",
+    "note": "two modes: if KnativeDns set -> consul://consulAddr/name.domain; else consul://consulAddr/name?healthy=true with round_robin balancer",
+    "tls": "insecure unless TLS env set",
+    "timeout": "no per-call timeout set in code (grpc default: none)"
+   },
+   "source_file": "dialer/dialer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:57+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:comp:registry",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client (consul)",
+   "summary": "Consul API client handle used for client-side round-robin load balancing",
+   "details": {
+    "how": "registry.NewClient(consulAddr) -> consul.API client",
+    "role": "used as load balancer source (Dial WithBalancer) for consul:// resolver; frontend does NOT register itself (no Register call in frontend code)",
+    "note": "registry.Client only provides the consul API handle for client-side LB"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 26,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:57+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:comp:obsHTTP",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs.HTTP (metrics + panic recovery)",
+   "summary": "Shared obs.HTTP wrapper: per-route metrics, panic recovery, failure logging (service=frontend)",
+   "details": {
+    "covers": "every business route (each wrapped individually in Run)",
+    "logs": "logs route+status on >=500; recovers panics -> 500",
+    "metrics": "http_requests_total{service,route,code}, http_request_duration_seconds, http_response_size_bytes, requests_in_flight{kind=http}, app_panics_total",
+    "note": "/healthz and static / are NOT wrapped (healthz explicitly, static via FileServer under mux but wrapped by cacheStatic only)"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 86,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:56+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:comp:limiter",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "component",
+   "kind": "middleware",
+   "name": "per-client rate limiter",
+   "summary": "Per-client token-bucket rate limiter (20 rps avg / 40 burst) in front of the whole mux",
+   "details": {
+    "covers": "all HTTP routes (outermost handler)",
+    "how": "newLimiter().limit(mux) wraps the whole mux",
+    "purpose": "anti-bot: 429 with Retry-After:1 when exceeded",
+    "rate": "per-client (by RemoteAddr IP) token bucket, 20 req/s avg, burst 40 (constants in limit.go)",
+    "sweep": "forgets clients idle 10 min, runs every minute"
+   },
+   "source_file": "services/frontend/limit.go",
+   "source_line": 22,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:56+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:comp:tracingMux",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "component",
+   "kind": "middleware",
+   "name": "tracing.TracedServeMux",
+   "summary": "ServeMux that starts an HTTP server span per route (opentracing/jaeger)",
+   "details": {
+    "covers": "all routes via TracedServeMux (wraps each Handle)",
+    "how": "nethttp.Middleware with operation name \"HTTP <method> <pattern>\"",
+    "library": "opentracing-contrib/go-stdlib nethttp"
+   },
+   "source_file": "tracing/mux.go",
+   "source_line": 24,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:57+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:comp:Server",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "component",
+   "kind": "service_class",
+   "name": "frontend.Server",
+   "summary": "Main HTTP server: owns all 7 gRPC clients, builds mux + middleware, serves HTTP (optionally TLS)",
+   "details": {
+    "fields": "searchClient, profileClient, recommendationClient, userClient, reviewClient, attractionsClient, reservationClient, KnativeDns, IpAddr, ConsulAddr, Port, Tracer, Registry",
+    "init": "Run() inits 6 gRPC clients eagerly (search, profile, recommendation, reservation, review, attractions); user client dialed lazily on first use (userCli)",
+    "role": "main server struct; wires clients, mux, middleware"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 36,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:56+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:dep:grpc",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC client (outgoing calls to 7 services)",
+   "details": {
+    "declared": "v1.56.3 (go.mod)",
+    "role": "HTTP client conn to 7 services, keepalive, insecure by default"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:13+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:dep:consul-api",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "hashicorp/consul/api",
+   "summary": "Consul Go API client (client-side load balancer source)",
+   "details": {
+    "declared": "v1.26.1 (go.mod; consul replaced to v1.15.7)",
+    "role": "consul API client for LB (registry.Client)"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:dep:grpc-consul-resolver",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "mbobakov/grpc-consul-resolver",
+   "summary": "Consul-based gRPC name resolver (service discovery)",
+   "details": {
+    "declared": "v1.5.3 (go.mod)",
+    "role": "resolves consul://<consul>/<name> to backend addresses"
+   },
+   "source_file": "go.mod",
+   "source_line": 11,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:dep:jaeger",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "opentracing + jaeger-client-go",
+   "summary": "Distributed tracing: opentracing/jaeger spans over HTTP + gRPC",
+   "details": {
+    "declared": "opentracing v1.2.0 + jaeger-client-go v2.30.0 + go-stdlib v1.0.0 (go.mod)",
+    "role": "HTTP server spans (tracing.TracedServeMux) + client spans (otgrpc); UDP reporter to jaegerAddress"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:dep:prometheus-client",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "prometheus/client_golang",
+   "summary": "Prometheus client: exposes /metrics on METRICS_PORT",
+   "details": {
+    "declared": "v1.17.0 (go.mod)",
+    "role": "obs/metrics.go registers http_requests_total, http_request_duration_seconds, http_response_size_bytes, requests_in_flight, app_panics_total, app_log_messages_total, build_info; exposed at METRICS_PORT"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:dep:zerolog",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "rs/zerolog",
+   "summary": "Structured JSON logging (obs.Init sets global logger to stdout)",
+   "details": {
+    "declared": "v1.31.0 (go.mod)",
+    "role": "structured logging to stdout (captured by journald)"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET / (static web UI)",
+   "summary": "Serves embedded static frontend (index.html Google-Maps UI + stylesheets); browser then calls /hotels",
+   "details": {
+    "method": "GET (any)",
+    "path": "/",
+    "handler": "http.FileServer(http.FS(staticContent)) wrapped by cacheStatic (Cache-Control: public, max-age=3600)",
+    "serves": "go:embed static/* = static/index.html (Google Maps, loads Google Maps JS from maps.google.com browser-side, hardcodes /hotels?inDate=...&outDate=...&lat=37.7749&lon=-122.4194) + static/stylesheets/main.css",
+    "note": "index.html also loads external Google Maps JS (browser-side, not a server call)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 97,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:46+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/cinema",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /cinema",
+   "summary": "Auth-gated nearby cinemas; calls user.CheckUser then attractions.NearbyCinema",
+   "details": {
+    "method": "GET",
+    "path": "/cinema",
+    "handler": "s.cinemaHandler",
+    "params": "username, password, hotelId (required)",
+    "flow": "userCli().CheckUser -> attractions.NearbyCinema -> message {\"message\": \"Have cinemas = N\"}",
+    "note": "Uses response before checking err (revResp nil on error -> panic, recovered to 500)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 534,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/healthz",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /healthz",
+   "summary": "HTTP health check; returns \"ok\"",
+   "details": {
+    "method": "GET",
+    "path": "/healthz",
+    "handler": "inline (w.Write([]byte(\"ok\")))",
+    "note": "Not wrapped by obs.HTTP (no metrics); returns 200 always"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 106,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/hotels",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /hotels",
+   "summary": "Search hotels by lat/lon+dates; calls search, then availability + profiles in parallel",
+   "details": {
+    "method": "GET",
+    "path": "/hotels",
+    "handler": "s.searchHandler",
+    "params": "inDate, outDate, lat, lon (required), locale (default en)",
+    "flow": "search.Nearby -> then reservation.CheckAvailability AND profile.GetProfiles in parallel (sync.WaitGroup) -> filter hotels to available -> geoJSON response",
+    "note": "If CheckAvailability errors, falls back to showing all nearby hotels (warn log)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 209,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/museums",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /museums",
+   "summary": "Auth-gated nearby museums; calls user.CheckUser then attractions.NearbyMus",
+   "details": {
+    "method": "GET",
+    "path": "/museums",
+    "handler": "s.museumHandler",
+    "params": "username, password, hotelId (required)",
+    "flow": "userCli().CheckUser -> attractions.NearbyMus -> message {\"message\": \"Have museums = N\"}",
+    "note": "Uses response before checking err (revResp nil on error -> panic, recovered to 500)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 477,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/recommendations",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /recommendations",
+   "summary": "Recommend hotels by lat/lon + criterion (dis/rate/price); calls recommendation then profiles",
+   "details": {
+    "method": "GET",
+    "path": "/recommendations",
+    "handler": "s.recommendHandler",
+    "params": "lat, lon (required), require in {dis,rate,price} (required), locale (default en)",
+    "flow": "recommendation.GetRecommendations -> profile.GetProfiles -> geoJSON response"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 313,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/reservation",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /reservation",
+   "summary": "Make a booking; auth gate then reservation.MakeReservation",
+   "details": {
+    "method": "GET",
+    "path": "/reservation",
+    "handler": "s.reservationHandler",
+    "params": "inDate, outDate (YYYY-MM-DD), hotelId, customerName, username, password (required), number (optional rooms)",
+    "flow": "userCli().CheckUser -> reservation.MakeReservation -> message {\"message\": \"Reserve successfully!\" | \"Failed. Already reserved.\"}",
+    "note": "Booking path; customerName sent to reservation service"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 628,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/restaurants",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /restaurants",
+   "summary": "Auth-gated nearby restaurants; calls user.CheckUser then attractions.NearbyRest",
+   "details": {
+    "method": "GET",
+    "path": "/restaurants",
+    "handler": "s.restaurantHandler",
+    "params": "username, password, hotelId (required)",
+    "flow": "userCli().CheckUser -> attractions.NearbyRest -> message {\"message\": \"Have restaurants = N\"}",
+    "note": "Uses response before checking err (revResp nil on error -> panic, recovered to 500)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 420,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/review",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /review",
+   "summary": "Auth-gated hotel reviews; calls user.CheckUser then review.GetReviews",
+   "details": {
+    "method": "GET",
+    "path": "/review",
+    "handler": "s.reviewHandler",
+    "params": "username, password, hotelId (required)",
+    "flow": "userCli().CheckUser -> review.GetReviews -> message {\"message\": \"Have reviews = N\"}"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 363,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:route:/user",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GET /user (login check)",
+   "summary": "Username/password login gate; calls user.CheckUser",
+   "details": {
+    "method": "GET",
+    "path": "/user",
+    "handler": "s.userHandler",
+    "params": "username, password (required)",
+    "flow": "userCli().CheckUser -> message {\"message\": \"Login successfully!\" | \"Failed...\"}",
+    "note": "Login path; password in query string"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 591,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:15:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:cfg:config.json",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "config.json (main config)",
+   "summary": "Main service config (JSON map) read at startup",
+   "details": {
+    "keys": "FrontendPort, FrontendIP, KnativeDomainName, jaegerAddress, consulAddress",
+    "note": "value unreadable (root:hotel 0640, monitor user denied); keys verified from cmd/frontend/main.go",
+    "path": "/etc/hotel/config.json",
+    "read_by": "main.go via obs.ConfigPath() ($HOTEL_CONFIG); parsed as map[string]string"
+   },
+   "source_file": "cmd/frontend/main.go",
+   "source_line": 23,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:07+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:cfg:frontend.env",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "frontend.env (env file)",
+   "summary": "Environment file: log level, GC, metrics port, TLS, jaeger sample ratio",
+   "details": {
+    "env_vars": "LOG_LEVEL (default info), GC (default 100), METRICS_PORT (default none -> no listener; live 9080), JAEGER_SAMPLE_RATIO (default 0.01), TLS (default off), MEMC_TIMEOUT (default 2s), DSB_GRPC_NETWORK (unused in frontend, registry.getLocalIP only)",
+    "note": "file unreadable (looks like secret to vpsmon); names verified from code: obs.Init, tune.Init, tracing.Init, tls.checkTLS; values unverified",
+    "path": "/etc/hotel/frontend.env (EnvironmentFile in hotel@.service)",
+    "role": "environment file loaded by systemd for this service"
+   },
+   "source_file": "/etc/systemd/system/hotel@.service",
+   "source_line": 9,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:07+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:cfg:unit",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "hotel@frontend.service (systemd unit)",
+   "summary": "systemd template unit: sets HOTEL_CONFIG, env file, working dir, restart policy",
+   "details": {
+    "effective": "HOTEL_CONFIG=/etc/hotel/config.json, EnvironmentFile=/etc/hotel/frontend.env, WorkingDirectory=/opt/hotel/current, User/Group=hotel, Restart=on-failure RestartSec=3, TimeoutStopSec=10, NoNewPrivileges, ProtectSystem=full",
+    "note": "values verified (unit readable)",
+    "path": "/etc/systemd/system/hotel@.service (instance %i=frontend)",
+    "role": "systemd unit driving the service"
+   },
+   "source_file": "/etc/systemd/system/hotel@.service",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:07+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:api:consul",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Consul (service discovery + LB)",
+   "summary": "Consul HTTP API for service discovery / client-side load balancing",
+   "details": {
+    "host": "vps1:8500",
+    "how": "grpc-consul-resolver consul:// + registry.Client round_robin balancer",
+    "role": "service discovery: resolve srv-* names to addresses; client-side LB",
+    "target_service": "svc:consul"
+   },
+   "source_file": "dialer/dialer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:16:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:api:jaeger",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Jaeger (tracing spans)",
+   "summary": "Jaeger agent UDP reporter for distributed-trace spans",
+   "details": {
+    "host": "mon (10.97.0.215):6831/udp",
+    "how": "jaeger-client-go UDP reporter, span buffer flush 1s",
+    "sample": "JAEGER_SAMPLE_RATIO env (default 0.01)",
+    "target_service": "svc:jaeger"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:16:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:file:static",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "file_store",
+   "name": "embedded static content",
+   "summary": "Static web UI embedded via go:embed (index.html + CSS), served from memory",
+   "details": {
+    "functions": "http.FileServer(http.FS(staticContent)) in server.go Run (line 60-63, 97)",
+    "note": "no writes at runtime; no persistence. Service is stateless otherwise.",
+    "path": "repo: services/frontend/static/* (embedded at build time); served from in-memory embed.FS",
+    "serves": "index.html, stylesheets/main.css"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 31,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:16:05+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:log:journald",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald (zerolog)",
+   "summary": "Service log: zerolog JSON to stdout, captured by systemd journald",
+   "details": {
+    "default": "stdout (journald)",
+    "format": "zerolog JSON with svc=frontend, timestamp, caller",
+    "note": "default setup; LOG_LEVEL from frontend.env (unverified value). No custom log file.",
+    "path": "journalctl -u hotel@frontend"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:18+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-frontend:set:knative",
+   "level": 2,
+   "service": "hotel frontend",
+   "type": "resource",
+   "kind": "setting",
+   "name": "KnativeDomainName (dial mode switch)",
+   "summary": "Switches gRPC dialing between consul DNS suffix mode and healthy+round_robin mode",
+   "details": {
+    "effect": "if non-empty, dials consul://consulAddr/name.domain (per-service DNS suffix); if empty, dials consul://consulAddr/name?healthy=true with round_robin LB. Unverified which mode is live.",
+    "name": "KnativeDomainName",
+    "set_in": "/etc/hotel/config.json (read main.go:36)"
+   },
+   "source_file": "services/frontend/server.go",
+   "source_line": 196,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:17:07+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 425,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:51+00:00"
+  },
+  {
+   "id": 429,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:comp:dialer",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:51+00:00"
+  },
+  {
+   "id": 426,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:51+00:00"
+  },
+  {
+   "id": 427,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:51+00:00"
+  },
+  {
+   "id": 430,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:51+00:00"
+  },
+  {
+   "id": 428,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:51+00:00"
+  },
+  {
+   "id": 443,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 441,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 442,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:dep:grpc-consul-resolver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 446,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:dep:jaeger",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 445,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:dep:prometheus-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 444,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 447,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:cfg:config.json",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 448,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:cfg:frontend.env",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 449,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:cfg:unit",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:18+00:00"
+  },
+  {
+   "id": 431,
+   "src": "hotel-frontend:route:/",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:56+00:00"
+  },
+  {
+   "id": 397,
+   "src": "hotel-frontend:route:/",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 398,
+   "src": "hotel-frontend:route:/",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 438,
+   "src": "hotel-frontend:route:/cinema",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 417,
+   "src": "hotel-frontend:route:/cinema",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 418,
+   "src": "hotel-frontend:route:/cinema",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 419,
+   "src": "hotel-frontend:route:/cinema",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 440,
+   "src": "hotel-frontend:route:/healthz",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 432,
+   "src": "hotel-frontend:route:/hotels",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:56+00:00"
+  },
+  {
+   "id": 399,
+   "src": "hotel-frontend:route:/hotels",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 400,
+   "src": "hotel-frontend:route:/hotels",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 401,
+   "src": "hotel-frontend:route:/hotels",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 437,
+   "src": "hotel-frontend:route:/museums",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 414,
+   "src": "hotel-frontend:route:/museums",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 415,
+   "src": "hotel-frontend:route:/museums",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 416,
+   "src": "hotel-frontend:route:/museums",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 433,
+   "src": "hotel-frontend:route:/recommendations",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 402,
+   "src": "hotel-frontend:route:/recommendations",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 403,
+   "src": "hotel-frontend:route:/recommendations",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 404,
+   "src": "hotel-frontend:route:/recommendations",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 439,
+   "src": "hotel-frontend:route:/reservation",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 420,
+   "src": "hotel-frontend:route:/reservation",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 421,
+   "src": "hotel-frontend:route:/reservation",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 422,
+   "src": "hotel-frontend:route:/reservation",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 436,
+   "src": "hotel-frontend:route:/restaurants",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 411,
+   "src": "hotel-frontend:route:/restaurants",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 412,
+   "src": "hotel-frontend:route:/restaurants",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 413,
+   "src": "hotel-frontend:route:/restaurants",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 435,
+   "src": "hotel-frontend:route:/review",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 408,
+   "src": "hotel-frontend:route:/review",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 409,
+   "src": "hotel-frontend:route:/review",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 410,
+   "src": "hotel-frontend:route:/review",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 434,
+   "src": "hotel-frontend:route:/user",
+   "dst": "hotel-frontend:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:57+00:00"
+  },
+  {
+   "id": 405,
+   "src": "hotel-frontend:route:/user",
+   "dst": "hotel-frontend:comp:limiter",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 406,
+   "src": "hotel-frontend:route:/user",
+   "dst": "hotel-frontend:comp:obsHTTP",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 407,
+   "src": "hotel-frontend:route:/user",
+   "dst": "hotel-frontend:comp:tracingMux",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 423,
+   "src": "hotel-frontend:comp:dialer",
+   "dst": "hotel-frontend:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "resolver + balancer lookups per call"
+   },
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 424,
+   "src": "hotel-frontend:comp:tracingMux",
+   "dst": "hotel-frontend:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "publish",
+    "note": "spans reported per request"
+   },
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 396,
+   "src": "hotel-frontend:route:/",
+   "dst": "hotel-frontend:file:static",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T11:16:34+00:00"
+  },
+  {
+   "id": 450,
+   "src": "svc:hotel-frontend",
+   "dst": "hotel-frontend:log:journald",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T11:17:28+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "10 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "6 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "6 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

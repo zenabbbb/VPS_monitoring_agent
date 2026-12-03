@@ -1,0 +1,1004 @@
+{
+ "id": 3,
+ "title": "\"Cheapest hotels\" returns the most expensive: price scoring not inverted in recommendation.best()",
+ "trigger": "manual",
+ "question": "Customers say the 'cheapest hotels' recommendation shows expensive hotels.",
+ "status": "done",
+ "verdict": "root_cause",
+ "confidence": 0.93,
+ "summary": "The \"cheapest hotels\" recommendation is the frontend route `GET /recommendations?require=price`. The frontend passes `require` straight through to the recommendation gRPC service (services/frontend/server.go:327-338), which serves from an in-memory snapshot of recommendation-db. In `GetRecommendations` (services/recommendation/server.go:104-105), the `price` case scores each hotel as its raw `HPrice`. The `best()` helper (services/recommendation/server.go:136-148) keeps the hotels with the **highest** score (starts at `-Inf`, replaces on `v > top`). So `require=price` returns the hotels with the **highest** prices instead of the lowest \u2014 customers asking for \"cheapest\" are shown the expensive ones (seeded data prices range 120\u2013258, so the returned set is the 200\u2013258 tier). The `dis` case at server.go:100 correctly negates its score (closer = higher); the `price` case is missing the negation. This is a deterministic logic bug, not a failure: the endpoint is healthy (\u22485 req/s, all 200s, zero 500s; service up since 08:11, no errors in journal). The profile lookup that follows does not re-sort or filter the set, so the wrong hotels reach the client.",
+ "evidence": [
+  {
+   "ref": "E20",
+   "detail": "services/recommendation/server.go:104-105: case \"price\" -> s.best(func(h Hotel) float64 { return h.HPrice }); best() at 136-148 keeps highest score (top := math.Inf(-1); v > top replaces, v == top appends). Contrast line 100: dis case negates distance. Raw positive price therefore selects the most expensive hotels.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code: services/recommendation/server.go",
+   "kind": "code",
+   "quote": "res.HotelIds = s.best(func(h Hotel) float64 { return h.HPrice })",
+   "quote_found": true
+  },
+  {
+   "ref": "E19",
+   "detail": "cmd/recommendation/db.go seeds 80 test hotels with prices/rates spread over 109\u2013258 (e.g. hotel 6: rate 149, price 200; generated i%3==0 && i%5==4: rate 232, price 258). So the 'best-priced' set returned is visibly the expensive tier \u2014 matches the customer complaint.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code: cmd/recommendation/db.go",
+   "kind": "code",
+   "quote": "Hotel{\"6\", 37.7863, -122.4015, 149.00, 200.00},",
+   "quote_found": true
+  },
+  {
+   "ref": "E21",
+   "detail": "services/frontend/server.go:313-361 recommendHandler: validates require in {dis,rate,price}, forwards Require to recommendation.GetRecommendations, then profile.GetProfiles on the returned HotelIds and encodes geoJSON. No re-ranking client-side \u2014 the wrong set from the recommendation service is exactly what the customer sees.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code: services/frontend/server.go from line 290",
+   "kind": "code",
+   "quote": "recResp, err := s.recommendationClient.GetRecommendations(ctx, &recommendation.Request{",
+   "quote_found": true
+  },
+  {
+   "ref": "E34",
+   "detail": "Prometheus: rate of http_requests_total{service=\"frontend\",route=\"/recommendations\"}[30m] \u2014 code 200 \u2248 5.07/s, code 400 \u2248 0.026/s, code 500 = 0. Endpoint is healthy; the bug is semantic, not a failure.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "promql: sum by (code) (rate(http_requests_total{service=\"frontend\",route=\"/recommendations\"}[30m]))",
+   "kind": "metric",
+   "quote": "{code=200} = 5.065 (at 12:55:56)",
+   "quote_found": true
+  },
+  {
+   "ref": "E37",
+   "detail": "services/profile/server.go:92-146 GetProfiles: collects profile docs for the requested ids (memcached GetMulti + mongo FindOne) and appends them to a slice; no sorting or price-based filtering. Rules out the profile service as the place the wrong hotels come from.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code: services/profile/server.go from line 92",
+   "kind": "code",
+   "quote": "hotels = append(hotels, hotelProf)",
+   "quote_found": true
+  },
+  {
+   "ref": "E33",
+   "detail": "hotel@recommendation on vps2: MainPID=13636, ExecMainStartTimestamp 2026-12-03 08:11:19 UTC, binary at /opt/hotel/current (=d220b59) built 2026-12-02. Service is up and stable; the code in the copy matches the deployed revision, so the bug has been live at least since the 12-02 deploy. (No git history available on the server to pinpoint an earlier start.)",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps2: systemctl show hotel@recommendation -p MainPID -p ActiveEnterTimestamp -p ExecMainStartTimestamp -p FragmentPath 2>/dev/null; echo ---; ls -la --time-style=long-iso /opt/hotel/ 2>/dev/null; echo --- current ---; ls -la --time-style=long-iso /opt/hotel/current/bin/ | head",
+   "kind": "command",
+   "quote": "ExecMainStartTimestamp=Thu 2026-12-03 08:11:19 UTC",
+   "quote_found": true
+  }
+ ],
+ "recommendation": "Fix the price scoring in services/recommendation/server.go:105 so the lowest price wins. Minimal change: make the score `return -h.HPrice` (mirroring the `dis` case at line 100, which negates so closer = higher score). Cleaner alternative: add a direction flag to `best()` (min vs max) and use it for the price case, keeping `rate` as max. `rate` (highest rating = best) and `dis` are already correct. After the change, rebuild the recommendation binary and restart hotel@recommendation (systemd on vps2) \u2014 the hotels map is loaded once at startup (loadRecommendations, server.go:114) and never refreshed, so the running process will keep serving the old behavior until restarted. Also worth noting in the fix review: hotels missing a price field (HPrice=0) would suddenly appear \"cheapest\" once negated \u2014 verify the seeded/stored data always has price > 0.",
+ "services": [
+  "hotel recommendation",
+  "hotel frontend",
+  "hotel profile"
+ ],
+ "token_budget": 2000000,
+ "tokens_used": 120419,
+ "tokens_raw": 647518,
+ "tokens_cached": 585664,
+ "group_key": null,
+ "memory_used": [
+  {
+   "kind": "service",
+   "id": "svc:hotel-recommendation",
+   "label": "Service map: hotel recommendation"
+  },
+  {
+   "kind": "summary",
+   "id": "hotel recommendation",
+   "label": "Summary: hotel recommendation"
+  },
+  {
+   "kind": "service",
+   "id": "svc:hotel-frontend",
+   "label": "Service map: hotel frontend"
+  },
+  {
+   "kind": "summary",
+   "id": "hotel frontend",
+   "label": "Summary: hotel frontend"
+  }
+ ],
+ "feedback": null,
+ "error": null,
+ "created_at": "2026-12-03T12:54:39+00:00",
+ "started_at": "2026-12-03T12:54:39+00:00",
+ "ended_at": "2026-12-03T12:56:38+00:00",
+ "checks": {
+  "playbooks": [
+   "app-process"
+  ],
+  "no_playbook_reason": "",
+  "plan": [
+   {
+    "step": "Scope: customer 'cheapest' maps to /recommendations?require=price (frontend recommendHandler)",
+    "status": "done",
+    "note": "",
+    "ref": "E21",
+    "checked": true,
+    "source": "code: services/frontend/server.go from line 290"
+   },
+   {
+    "step": "H1: recommendation service returns wrong set for price - confirm best() picks highest price (missing negation)",
+    "status": "done",
+    "note": "",
+    "ref": "E20",
+    "checked": true,
+    "source": "code: services/recommendation/server.go"
+   },
+   {
+    "step": "H2: data/seed prices actually have spread so 'most expensive' is visibly expensive",
+    "status": "done",
+    "note": "",
+    "ref": "E19",
+    "checked": true,
+    "source": "code: cmd/recommendation/db.go"
+   },
+   {
+    "step": "H3: is it a failure/500 or recent change? API healthy 200s, service up since 08:11, logic bug not failure",
+    "status": "done",
+    "note": "",
+    "ref": "E34",
+    "checked": true,
+    "source": "promql: sum by (code) (rate(http_requests_total{service=\"frontend\",route=\"/recommendations\"}[30m]))"
+   },
+   {
+    "step": "Confirm profile.GetProfiles does not re-sort (order/set preserved, not the cause)",
+    "status": "done",
+    "note": "",
+    "ref": "E37",
+    "checked": true,
+    "source": "code: services/profile/server.go from line 92"
+   }
+  ]
+ },
+ "alert_count": 0,
+ "alerts": [],
+ "events": [
+  {
+   "id": 392,
+   "ts": "2026-12-03T12:54:39+00:00",
+   "type": "info",
+   "content": {
+    "message": "queued"
+   }
+  },
+  {
+   "id": 393,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI'll investigate why the 'cheapest hotels' recommendation returns expensive hotels. Starting with the fitting playbook and the service maps.\n\n\n\n"
+   }
+  },
+  {
+   "id": 394,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "playbook",
+    "args": {
+     "name": "app-process"
+    }
+   }
+  },
+  {
+   "id": 395,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "graph_query",
+    "args": {
+     "action": "service_map",
+     "service": "hotel recommendation"
+    }
+   }
+  },
+  {
+   "id": 396,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "graph_query",
+    "args": {
+     "action": "service_map",
+     "service": "hotel frontend"
+    }
+   }
+  },
+  {
+   "id": 397,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "playbook",
+    "result": "# Playbook: app-process\n(when: the application itself errors (exceptions, 5xx), crashes or restarts, hangs, or is slow)\n\n<objective>\nFind why the application errors, crashes, hangs or is slow, down to the code path (file:line) and what triggers\nit. Stop going deeper once a step explains the symptom with evidence.\n</objective>\n\n<inputs>\nThe trigger (alert or question) with its time window, the app's logs (read_log), request and resource metrics\n(promql), the code copy, and the memory map for what the app calls.\n</inputs>\n\n<steps>\nStep 1 - Scope the symptom\n  Goal: know what users see, where, and since when.\n  Action: which endpoints or features, since when (read_log mode=count on the errors, or request metrics in\n  promql), all requests or some.\n  Done when: you can state \"these requests fail at this rate since HH:MM\".\n\nStep 2 - Is it running\n  Goal: rule the process in or out.\n  Action: its processes, the process manager's status, restarts and their times, out-of-memory kills\n  (`journalctl -k`). If it died: the last lines of its log before each exit, and why.\n  Done when: you know it is up, or when it stopped and what shows why (or \"unknown\").\n\nStep 3 - Errors (suspect a)\n  Goal: the most frequent error shape that started at or just before the symptom.\n  Action: read_log level=error mode=patterns over the window; read full examples (context=2) and follow the stack\n  trace into the code (file:line).\n  Done when: the error is traced to a file:line, or no error matches the symptom start.\n\nStep 4 - What it calls (suspect b)\n  Goal: find out whether the cause is behind the app.\n  Action: if the error comes from a database, cache, queue or outside service, that part is the next suspect;\n  load its playbook.\n  Done when: the called part is cleared, or its playbook is loaded.\n\nStep 5 - Resources (suspect c)\n  Goal: rule resource exhaustion in or out.\n  Action: memory growth (a leak), CPU, file descriptors, threads, the worker pool exhausted.\n  Done when: each resource has a value from this investigation.\n\nStep 6 - Config and environment (suspect d)\n  Goal: rule a bad setting in or out.\n  Action: a setting, an environment variable (by name only) or a file the app reads changed or is missing.\n  Done when: the relevant settings are checked, or none relates to the error.\n\nStep 7 - Something changed just before (suspect e)\n  Action: a deploy, a dependency update or a config change: load after-change.\n  Done when: the changes in the window are connected to the failure or ruled out.\n\nStep 8 - One level deeper\n  Goal: why this code path fails now and not before.\n  Action: input, data, a changed dependency, load.\n  Done when: you can state the trigger of the failure.\n\nStep 9 - Nothing conclusive\n  Action: for an error raised inside a framework or library, find the library and its version, and web_search its\n  issue tracker with the exact error text (a hint, never evidence).\n  Done when: the hint is confirmed here, or marked unverified.\n</steps>\n\n<rules>\n- It is essential that the error you blame started at or before the symptom. A frequent error that started\n  later is a consequence.\n- Read the code at the file:line from the trace before you describe what it does.\n- Several causes possible? List them all instead of picking one.\n</rules>\n\n<examples>\nExample 1 - exception from a code path.\n\"/checkout returns 500 since 11:20.\" read_log patterns: 412 times \"KeyError: 'currency'\" from 11:19, raised at\ncheckout/pricing.py:57, which looks up 'currency'; the app's files are dated 11:15. Process up, memory flat.\nRoot cause: the new lookup assumes a field that old carts lack.\n\nExample 2 - resource leak.\n\"The app restarts every few hours.\" journalctl -k shows out-of-memory kills at 02:11, 05:40, 09:02. promql memory\nof the app grows steadily after each start. No errors in the log before each exit. Report: likely_cause, a memory\nleak; the code location is unknown, so say so.\n\nExample 3 - the cause is behind the app.\n\"Pages time out.\" The app log shows \"connection timed out\" to its data store from 14:30. The app code is fine;\nload that part's playbook.\n</examples>\n\n<report>\nThe error, where it is raised (file:line), what triggers it, since when, how many users or requests are affected,\nand the fix.\n</report>",
+    "is_error": false
+   }
+  },
+  {
+   "id": 398,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "graph_query",
+    "result": "# Service hotel recommendation (Level 2)\n\ngRPC service returning hotel ids best by distance/rate/price from an in-memory snapshot of recommendation-db.\n\n- code_folder: cmd/recommendation; config: /etc/hotel/config.json (RecommendPort=8085, RecommendMongoAddress -> vps3:27020), /etc/hotel/recommendation.env (HOTEL_CONFIG, LOG_LEVEL, GC, METRICS_PORT=9085, TLS?, JAEGER_SAMPLE_RATIO? \u2014 env file root-only, values unverified); deploy_path: /opt/hotel/curre\u2026\n\n## Entry points\n### backend_route\n- **Recommendation/GetRecommendations** `hotel-recommendation:route:Recommendation/GetRecommendations` [services/recommendation/server.go:91]: gRPC route: returns hotel ids scoring best on distance (dis), rate, or price from an in-memory snapshot.\n  - handler: (*Server).GetRecommendations; in_memory_only: hotels map loaded once at startup; no per-request DB access; method: gRPC; note: default branch logs warn 'Wrong require parameter' and returns empty HotelIds (no error); path: Recommendation/GetRecommendations; require_values: [\"dis (closest: -\u2026\n  - passes through: recommendation.Server, obs.ServerInterceptor + otgrpc tracing\n- **gRPC health (grpc.health.v1)** `hotel-recommendation:route:health` [obs/lifecycle.go:20]: gRPC health endpoint (registered by obs.ServeGRPC) used by consul's 5s check.\n  - handler: grpc health service registered by obs.ServeGRPC (obs/lifecycle.go:20-22), status set SERVING at startup, Shutdown() on SIGTERM/SIGINT; note: used by consul's 5s gRPC check registered at registry.Client.Register (registry/registry.go:91); path: grpc.health.v1.Health/Check\n\n## Components\n### client\n- **registry.Client** `hotel-recommendation:comp:registry-client` [registry/registry.go:26]: Consul client: registers/deregisters the service with a gRPC health check.\n  - class: registry.Client; note: env DSB_GRPC_NETWORK selects NIC when multiple IPs; Register adds gRPC health check interval 5s / timeout 2s / DeregisterCriticalServiceAfter 30m; purpose: register name srv-recommendation with uuid + ip + port at startup; Deregister(uuid) on shutdown (also called by ob\u2026\n  - uses: consul agent (vps1:8500) (call)\n\n### middleware\n- **obs.ServerInterceptor + otgrpc tracing** `hotel-recommendation:comp:obs-interceptor` [obs/interceptors.go:40]: Shared middleware on every gRPC route: metrics, panic recovery, failure logging, tracing.\n  - covers: all gRPC routes (applied in Server.Run via obs.ServerOptions + otgrpc.OpenTracingServerInterceptor(s.Tracer), server.go:60); does: recovers panics (panics metric + log.Error 'recovered from panic'), increments grpc_server_requests with code label, observes grpc_server_duration, log.Error 're\u2026\n\n### module\n- **initializeDatabase (cmd/recommendation)** `hotel-recommendation:comp:db-init` [cmd/recommendation/db.go:21]: Startup module: builds 80 test hotels, connects to MongoDB, seeds when empty.\n  - class: initializeDatabase (package main); note: builds 80 hardcoded test Hotel docs (6 explicit + 74 generated), connects to mongodb://<RecommendMongoAddress>, SeedsOnce on recommendation-db.recommendation with hotelId index; returns client + close func; log.Panic on connect error, log.Fatal on seed\u2026\n  - uses: mongod@recommendation (vps3:27020) (call), recommendation-db.recommendation (write)\n- **loadRecommendations** `hotel-recommendation:comp:load-recommendations` [services/recommendation/server.go:114]: Startup loader: reads the whole recommendation collection into the in-memory map (error paths under-logged).\n  - class: loadRecommendations; functions: [\"Find(bson.D{}) once at startup (server.go:116) read\", \"SeedOnce write in cmd/recommendation/db.go:77 when empty\"]; note: bug in current code: Msgf format string 'Failed get hotels data: ' has no %s verb so the error text is dropped (server.go:118 and :124); t\u2026\n  - uses: recommendation-db.recommendation (read)\n\n### service_class\n- **recommendation.Server** `hotel-recommendation:comp:Server` [services/recommendation/server.go:28]: Main gRPC server: loads hotels into memory, serves recommendations, registers in consul.\n  - class: recommendation.Server; fields: hotels map[string]Hotel, uuid, Tracer, Port, IpAddr, MongoClient, Registry; note: Run() starts gRPC server on :Port (config RecommendPort), keepalive 120s, optional TLS via tls.GetServerOpt, registers srv-recommendation in consul, deregisters on shutdown; hotels\u2026\n  - uses: jaeger agent (mon:6831/udp) (call), recommendation-db.recommendation (read)\n\n## Resources\n### external_api\n- **consul agent (vps1:8500)** `hotel-recommendation:api:consul` [registry/registry.go:77]: Consul register/deregister of srv-recommendation with a 5s gRPC health check.\n  - answers: calls; host: vps1:8500; protocol: HTTP consul API; target_service: consul; what: ServiceRegister('srv-recommendation', gRPC check 5s/2s, DeregisterCriticalServiceAfter 30m) at startup; ServiceDeregister(uuid) on SIGTERM/SIGINT (obs.ServeGRPC) and in Server.Shutdown\n- **jaeger agent (mon:6831/udp)** `hotel-recommendation:api:jaeger` [tracing/tracer.go:28]: Jaeger span reporting for gRPC requests, 1% probabilistic sampling by default.\n  - answers: calls; host: mon:6831/udp; protocol: UDP (thrift) to jaeger agent; sampler: probabilistic, default 0.01 (JAEGER_SAMPLE_RATIO env can raise it, capped at 1); spans: server span per gRPC call via otgrpc.OpenTracingServerInterceptor(s.Tracer) in services/recommendation/server.go:60; LogSpans f\u2026\n- **mongod@recommendation (vps3:27020)** `hotel-recommendation:api:mongo` [cmd/recommendation/main.go:37]: MongoDB (db recommendation-db) read once at startup into the in-memory hotels map; seeded with 80 test docs when empty.\n  - answers: calls; host: vps3:27020; protocol: mongo wire protocol; target_service: mongodb (x8) / mongod@recommendation; when: startup only: SeedOnce (EstimatedDocumentCount + InsertMany if empty, index on hotelId) in cmd/recommendation/db.go:77, and Find(bson.D{}) in services/recommendation/server.go\u2026\n\n### log_source\n- **journal (journalctl -u hotel@recommendation)** `hotel-recommendation:log:journal` [obs/metrics.go:88]: Application log: zerolog console to stdout, captured by journald (systemd unit hotel@recommendation).\n  - format: zerolog console writer: timestamp RFC3339, no color, Caller, field svc=recommendation; every log line counted in app_log_messages_total; note: stderr also goes to journal; stdout/stderr are both captured by systemd journal (no StandardOutput= override in the unit); records: startup sequence \u2026\n\n### setting\n- **HOTEL_CONFIG** `hotel-recommendation:setting:config-path` [obs/lifecycle.go:65]: Env: path of the service config file.\n  - name: HOTEL_CONFIG; note: from systemd unit hotel@.service Environment=HOTEL_CONFIG=/etc/hotel/config.json; what: path of the config JSON; obs.ConfigPath() falls back to config.json in the working directory (/opt/hotel/current per unit)\n- **LOG_LEVEL / GC** `hotel-recommendation:setting:tune-env` [tune/setting.go:96]: Tune env vars (log level, GC percent) from /etc/hotel/recommendation.env.\n  - name: LOG_LEVEL / GC; note: read by tune.Init() in main.go:20; defaults: log level info (empty value maps to ERROR level per switch), GC percent 100; live value in /etc/hotel/recommendation.env is unreadable (root-only env file, access refused); what: tune env: global zerolog level + runtime.GCPerce\u2026\n- **METRICS_PORT / TLS / JAEGER_SAMPLE_RATIO** `hotel-recommendation:setting:metrics-tls-jaeger` [obs/metrics.go:92]: Env: metrics port (9085), optional gRPC TLS, jaeger sample ratio.\n  - name: METRICS_PORT / TLS / JAEGER_SAMPLE_RATIO; note: METRICS_PORT: live 9085 verified via ss on vps2; no listener when unset (obs.Init:92). TLS: optional; when set to true/1 it loads x509/server_cert.pem + x509/server_key.pem from CWD and serves gRPC over TLS (unverified whether set in the live env\u2026\n- **config.json Recommend* keys** `hotel-recommendation:setting:recommend-keys` [cmd/recommendation/main.go:37]: Config keys: RecommendPort, RecommendIP, RecommendMongoAddress.\n  - name: RecommendPort / RecommendIP / RecommendMongoAddress; note: values live in /etc/hotel/config.json (root-only 0640; repo config.json is the docker-compose default: RecommendPort=8085, RecommendMongoAddress=mongodb-recommendation:27017 \u2014 the production values are unverified beyond the live ports)\u2026\n\n### table\n- **recommendation-db.recommendation** `hotel-recommendation:table:recommendation` [cmd/recommendation/db.go:76]: Only collection: 80 test hotels (hotelId/lat/lon/rate/price), seeded at startup, read once into memory.\n  - columns: [\"hotelId\", \"lat\", \"lon\", \"rate\", \"price\"]; functions: [\"SeedOnce (write) inserts 80 test hotels when empty in cmd/recommendation/db.go:77\", \"loadRecommendations (read) in services/recommendation/server.go:114 \u2014 Find(bson.D{}) at startup into in-memory map keyed by hotelId\", \"GetRecommendat\u2026\n\n## Dependencies\n### library\n- **github.com/hailocab/go-geoindex** `hotel-recommendation:dep:geoindex` [go.mod:9]: Geo distance computation for 'dis' recommendation mode.\n  - answers: depends; declared_version: v0.0.0-20160127134810; role: geoindex.Distance for the dis (distance) scoring in GetRecommendations, server.go:100\n- **github.com/hashicorp/consul/api** `hotel-recommendation:dep:consul-api` [go.mod:10]: Consul API client for service registration.\n  - answers: depends; declared_version: v1.26.1 (consul API; consul core replaced to v1.15.7 in go.mod); role: HTTP agent API for register/deregister via registry.Client\n- **github.com/prometheus/client_golang** `hotel-recommendation:dep:prometheus-client` [go.mod:14]: Prometheus client (metrics + /metrics endpoint).\n  - answers: depends; declared_version: v1.17.0; role: promauto metrics + /metrics HTTP listener on METRICS_PORT (9085 live)\n- **github.com/rs/zerolog** `hotel-recommendation:dep:zerolog` [go.mod:15]: Logging library (stdout, console format).\n  - answers: depends; declared_version: v1.31.0; role: structured logging to stdout (zerolog.ConsoleWriter in obs.Init), global level from LOG_LEVEL\n- **github.com/uber/jaeger-client-go** `hotel-recommendation:dep:jaeger-client` [go.mod:16]: Jaeger client (tracer + UDP reporter).\n  - answers: depends; declared_version: v2.30.0+incompatible; role: jaeger client: probabilistic sampler + UDP reporter (mon:6831)\n- **go.mongodb.org/mongo-driver** `hotel-recommendation:dep:mongo-driver` [go.mod:17]: MongoDB driver (startup read + seed only).\n  - answers: depends; declared_version: v1.12.2; role: mongo client: connect, SeedOnce insert, Find at startup; command latency monitor in obs.ClientOptions\n- **google.golang.org/grpc** `hotel-recommendation:dep:grpc` [go.mod:19]: gRPC framework (server, health, keepalive).\n  - answers: depends; declared_version: v1.56.3; role: gRPC server + health service (grpc.health.v1), keepalive params\n- **grpc-ecosystem/grpc-opentracing** `hotel-recommendation:dep:grpc-opentracing` [go.mod:8]: OpenTracing gRPC interceptor (jaeger spans).\n  - answers: depends; declared_version: v0.0.0-20180507213350; role: otgrpc.OpenTracingServerInterceptor: server span per gRPC call\n\n[ref E17]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 399,
+   "ts": "2026-12-03T12:54:48+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "graph_query",
+    "result": "# Service hotel frontend (Level 2)\n\nEdge HTTP gateway (vps1) behind nginx: 10 routes; stateless aggregator calling 7 hotel gRPC services via consul resolver; per-client rate limit; embedded static web UI; logs to journald (zerolog), metrics :9080.\n\n- code_folder: cmd/frontend; deploy_path: /opt/hotel/current/bin/frontend (systemd unit hotel@frontend on vps1); language: Go (net/http + gRPC clients via grpc-consul-resolver); entry_point: yes; http_port: 5000; metrics_port: 9080; logs: [\"journalctl -u hotel@frontend (zerolog JSON to stdout, LOG_LEV\u2026\n\n## Entry points\n### backend_route\n- **GET / (static web UI)** `hotel-frontend:route:/` [services/frontend/server.go:97]: Serves embedded static frontend (index.html Google-Maps UI + stylesheets); browser then calls /hotels\n  - method: GET (any); path: /; handler: http.FileServer(http.FS(staticContent)) wrapped by cacheStatic (Cache-Control: public, max-age=3600); serves: go:embed static/* = static/index.html (Google Maps, loads Google Maps JS from maps.google.com browser-side, hardcodes /hotels?inDate=...&outDate=...&lat=\u2026\n  - passes through: frontend.Server, per-client rate limiter, tracing.TracedServeMux\n  - uses: embedded static content (read)\n- **GET /cinema** `hotel-frontend:route:/cinema` [services/frontend/server.go:534]: Auth-gated nearby cinemas; calls user.CheckUser then attractions.NearbyCinema\n  - method: GET; path: /cinema; handler: s.cinemaHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyCinema -> message {\"message\": \"Have cinemas = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /healthz** `hotel-frontend:route:/healthz` [services/frontend/server.go:106]: HTTP health check; returns \"ok\"\n  - method: GET; path: /healthz; handler: inline (w.Write([]byte(\"ok\"))); note: Not wrapped by obs.HTTP (no metrics); returns 200 always\n  - passes through: frontend.Server\n- **GET /hotels** `hotel-frontend:route:/hotels` [services/frontend/server.go:209]: Search hotels by lat/lon+dates; calls search, then availability + profiles in parallel\n  - method: GET; path: /hotels; handler: s.searchHandler; params: inDate, outDate, lat, lon (required), locale (default en); flow: search.Nearby -> then reservation.CheckAvailability AND profile.GetProfiles in parallel (sync.WaitGroup) -> filter hotels to available -> geoJSON response; note: If CheckAva\u2026\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /museums** `hotel-frontend:route:/museums` [services/frontend/server.go:477]: Auth-gated nearby museums; calls user.CheckUser then attractions.NearbyMus\n  - method: GET; path: /museums; handler: s.museumHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyMus -> message {\"message\": \"Have museums = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /recommendations** `hotel-frontend:route:/recommendations` [services/frontend/server.go:313]: Recommend hotels by lat/lon + criterion (dis/rate/price); calls recommendation then profiles\n  - method: GET; path: /recommendations; handler: s.recommendHandler; params: lat, lon (required), require in {dis,rate,price} (required), locale (default en); flow: recommendation.GetRecommendations -> profile.GetProfiles -> geoJSON response\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /reservation** `hotel-frontend:route:/reservation` [services/frontend/server.go:628]: Make a booking; auth gate then reservation.MakeReservation\n  - method: GET; path: /reservation; handler: s.reservationHandler; params: inDate, outDate (YYYY-MM-DD), hotelId, customerName, username, password (required), number (optional rooms); flow: userCli().CheckUser -> reservation.MakeReservation -> message {\"message\": \"Reserve successfully!\" | \"Failed. Alre\u2026\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /restaurants** `hotel-frontend:route:/restaurants` [services/frontend/server.go:420]: Auth-gated nearby restaurants; calls user.CheckUser then attractions.NearbyRest\n  - method: GET; path: /restaurants; handler: s.restaurantHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyRest -> message {\"message\": \"Have restaurants = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /review** `hotel-frontend:route:/review` [services/frontend/server.go:363]: Auth-gated hotel reviews; calls user.CheckUser then review.GetReviews\n  - method: GET; path: /review; handler: s.reviewHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> review.GetReviews -> message {\"message\": \"Have reviews = N\"}\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /user (login check)** `hotel-frontend:route:/user` [services/frontend/server.go:591]: Username/password login gate; calls user.CheckUser\n  - method: GET; path: /user; handler: s.userHandler; params: username, password (required); flow: userCli().CheckUser -> message {\"message\": \"Login successfully!\" | \"Failed...\"}; note: Login path; password in query string\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n\n## Components\n### client\n- **dialer (gRPC via consul resolver)** `hotel-frontend:comp:dialer` [dialer/dialer.go:34]: gRPC client factory: consul:// resolver, tracing interceptor, keepalive, optional LB/TLS\n  - how: dialer.Dial(\"consul://<consulAddr>/<name>...\", WithTracer); keepalive: client keepalive 120s; load_balancing: round_robin via WithBalancer (only when KnativeDns empty); note: two modes: if KnativeDns set -> consul://consulAddr/name.domain; else consul://consulAddr/name?healthy=true with round_r\u2026\n  - uses: Consul (service discovery + LB) (call)\n- **registry.Client (consul)** `hotel-frontend:comp:registry` [registry/registry.go:26]: Consul API client handle used for client-side round-robin load balancing\n  - how: registry.NewClient(consulAddr) -> consul.API client; role: used as load balancer source (Dial WithBalancer) for consul:// resolver; frontend does NOT register itself (no Register call in frontend code); note: registry.Client only provides the consul API handle for client-side LB\n\n### middleware\n- **obs.HTTP (metrics + panic recovery)** `hotel-frontend:comp:obsHTTP` [obs/interceptors.go:86]: Shared obs.HTTP wrapper: per-route metrics, panic recovery, failure logging (service=frontend)\n  - covers: every business route (each wrapped individually in Run); logs: logs route+status on >=500; recovers panics -> 500; metrics: http_requests_total{service,route,code}, http_request_duration_seconds, http_response_size_bytes, requests_in_flight{kind=http}, app_panics_total; note: /healthz and st\u2026\n- **per-client rate limiter** `hotel-frontend:comp:limiter` [services/frontend/limit.go:22]: Per-client token-bucket rate limiter (20 rps avg / 40 burst) in front of the whole mux\n  - covers: all HTTP routes (outermost handler); how: newLimiter().limit(mux) wraps the whole mux; purpose: anti-bot: 429 with Retry-After:1 when exceeded; rate: per-client (by RemoteAddr IP) token bucket, 20 req/s avg, burst 40 (constants in limit.go); sweep: forgets clients idle 10 min, runs every min\u2026\n- **tracing.TracedServeMux** `hotel-frontend:comp:tracingMux` [tracing/mux.go:24]: ServeMux that starts an HTTP server span per route (opentracing/jaeger)\n  - covers: all routes via TracedServeMux (wraps each Handle); how: nethttp.Middleware with operation name \"HTTP <method> <pattern>\"; library: opentracing-contrib/go-stdlib nethttp\n  - uses: Jaeger (tracing spans) (publish)\n\n### service_class\n- **frontend.Server** `hotel-frontend:comp:Server` [services/frontend/server.go:36]: Main HTTP server: owns all 7 gRPC clients, builds mux + middleware, serves HTTP (optionally TLS)\n  - fields: searchClient, profileClient, recommendationClient, userClient, reviewClient, attractionsClient, reservationClient, KnativeDns, IpAddr, ConsulAddr, Port, Tracer, Registry; init: Run() inits 6 gRPC clients eagerly (search, profile, recommendation, reservation, review, attractions); user client\u2026\n\n## Resources\n### config_file\n- **config.json (main config)** `hotel-frontend:cfg:config.json` [cmd/frontend/main.go:23]: Main service config (JSON map) read at startup\n  - keys: FrontendPort, FrontendIP, KnativeDomainName, jaegerAddress, consulAddress; note: value unreadable (root:hotel 0640, monitor user denied); keys verified from cmd/frontend/main.go; path: /etc/hotel/config.json; read_by: main.go via obs.ConfigPath() ($HOTEL_CONFIG); parsed as map[string]string\n- **frontend.env (env file)** `hotel-frontend:cfg:frontend.env` [/etc/systemd/system/hotel@.service:9]: Environment file: log level, GC, metrics port, TLS, jaeger sample ratio\n  - env_vars: LOG_LEVEL (default info), GC (default 100), METRICS_PORT (default none -> no listener; live 9080), JAEGER_SAMPLE_RATIO (default 0.01), TLS (default off), MEMC_TIMEOUT (default 2s), DSB_GRPC_NETWORK (unused in frontend, registry.getLocalIP only); note: file unreadable (looks like secret to \u2026\n- **hotel@frontend.service (systemd unit)** `hotel-frontend:cfg:unit` [/etc/systemd/system/hotel@.service:1]: systemd template unit: sets HOTEL_CONFIG, env file, working dir, restart policy\n  - effective: HOTEL_CONFIG=/etc/hotel/config.json, EnvironmentFile=/etc/hotel/frontend.env, WorkingDirectory=/opt/hotel/current, User/Group=hotel, Restart=on-failure RestartSec=3, TimeoutStopSec=10, NoNewPrivileges, ProtectSystem=full; note: values verified (unit readable); path: /etc/systemd/system/ho\u2026\n\n### external_api\n- **Consul (service discovery + LB)** `hotel-frontend:api:consul` [dialer/dialer.go:34]: Consul HTTP API for service discovery / client-side load balancing\n  - host: vps1:8500; how: grpc-consul-resolver consul:// + registry.Client round_robin balancer; role: service discovery: resolve srv-* names to addresses; client-side LB; target_service: svc:consul\n- **Jaeger (tracing spans)** `hotel-frontend:api:jaeger` [tracing/tracer.go:34]: Jaeger agent UDP reporter for distributed-trace spans\n  - host: mon (10.97.0.215):6831/udp; how: jaeger-client-go UDP reporter, span buffer flush 1s; sample: JAEGER_SAMPLE_RATIO env (default 0.01); target_service: svc:jaeger\n\n### file_store\n- **embedded static content** `hotel-frontend:file:static` [services/frontend/server.go:31]: Static web UI embedded via go:embed (index.html + CSS), served from memory\n  - functions: http.FileServer(http.FS(staticContent)) in server.go Run (line 60-63, 97); note: no writes at runtime; no persistence. Service is stateless otherwise.; path: repo: services/frontend/static/* (embedded at build time); served from in-memory embed.FS; serves: index.html, stylesheets/main.css\n\n### log_source\n- **journald (zerolog)** `hotel-frontend:log:journald` [obs/metrics.go:88]: Service log: zerolog JSON to stdout, captured by systemd journald\n  - default: stdout (journald); format: zerolog JSON with svc=frontend, timestamp, caller; note: default setup; LOG_LEVEL from frontend.env (unverified value). No custom log file.; path: journalctl -u hotel@frontend\n\n### setting\n- **KnativeDomainName (dial mode switch)** `hotel-frontend:set:knative` [services/frontend/server.go:196]: Switches gRPC dialing between con\n[... 1956 more characters cut; narrow your request]\n[ref E18]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 400,
+   "ts": "2026-12-03T12:54:51+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe map points directly at `GetRecommendations` (services/recommendation/server.go:91) with an in-memory snapshot. Let me read the code.\n\n\n"
+   }
+  },
+  {
+   "id": 401,
+   "ts": "2026-12-03T12:54:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "services/recommendation/server.go"
+    }
+   }
+  },
+  {
+   "id": 402,
+   "ts": "2026-12-03T12:54:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "cmd/recommendation/db.go"
+    }
+   }
+  },
+  {
+   "id": 403,
+   "ts": "2026-12-03T12:54:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "     1\tpackage recommendation\n     2\t\n     3\timport (\n     4\t\t\"hotel/obs\"\n     5\t\t\"context\"\n     6\t\t\"fmt\"\n     7\t\t\"math\"\n     8\t\t\"net\"\n     9\t\t\"time\"\n    10\t\n    11\t\t\"hotel/registry\"\n    12\t\tpb \"hotel/services/recommendation/proto\"\n    13\t\t\"hotel/tls\"\n    14\t\t\"github.com/google/uuid\"\n    15\t\t\"github.com/grpc-ecosystem/grpc-opentracing/go/otgrpc\"\n    16\t\t\"github.com/hailocab/go-geoindex\"\n    17\t\t\"github.com/opentracing/opentracing-go\"\n    18\t\t\"github.com/rs/zerolog/log\"\n    19\t\t\"go.mongodb.org/mongo-driver/bson\"\n    20\t\t\"go.mongodb.org/mongo-driver/mongo\"\n    21\t\t\"google.golang.org/grpc\"\n    22\t\t\"google.golang.org/grpc/keepalive\"\n    23\t)\n    24\t\n    25\tconst name = \"srv-recommendation\"\n    26\t\n    27\t// Server implements the recommendation service\n    28\ttype Server struct {\n    29\t\tpb.UnimplementedRecommendationServer\n    30\t\n    31\t\thotels map[string]Hotel\n    32\t\tuuid   string\n    33\t\n    34\t\tTracer      opentracing.Tracer\n    35\t\tPort        int\n    36\t\tIpAddr      string\n    37\t\tMongoClient *mongo.Client\n    38\t\tRegistry    *registry.Client\n    39\t}\n    40\t\n    41\t// Run starts the server\n    42\tfunc (s *Server) Run() error {\n    43\t\tif s.Port == 0 {\n    44\t\t\treturn fmt.Errorf(\"server port must be set\")\n    45\t\t}\n    46\t\n    47\t\tif s.hotels == nil {\n    48\t\t\ts.hotels = loadRecommendations(s.MongoClient)\n    49\t\t}\n    50\t\n    51\t\ts.uuid = uuid.New().String()\n    52\t\n    53\t\topts := []grpc.ServerOption{\n    54\t\t\tgrpc.KeepaliveParams(keepalive.ServerParameters{\n    55\t\t\t\tTimeout: 120 * time.Second,\n    56\t\t\t}),\n    57\t\t\tgrpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{\n    58\t\t\t\tPermitWithoutStream: true,\n    59\t\t\t}),\n    60\t\t\tobs.ServerOptions(otgrpc.OpenTracingServerInterceptor(s.Tracer)),\n    61\t\t}\n    62\t\n    63\t\tif tlsopt := tls.GetServerOpt(); tlsopt != nil {\n    64\t\t\topts = append(opts, tlsopt)\n    65\t\t}\n    66\t\n    67\t\tsrv := grpc.NewServer(opts...)\n    68\t\n    69\t\tpb.RegisterRecommendationServer(srv, s)\n    70\t\n    71\t\tlis, err := net.Listen(\"tcp\", fmt.Sprintf(\":%d\", s.Port))\n    72\t\tif err != nil {\n    73\t\t\tlog.Fatal().Msgf(\"failed to listen: %v\", err)\n    74\t\t}\n    75\t\n    76\t\terr = s.Registry.Register(name, s.uuid, s.IpAddr, s.Port)\n    77\t\tif err != nil {\n    78\t\t\treturn fmt.Errorf(\"failed register: %v\", err)\n    79\t\t}\n    80\t\tlog.Info().Msg(\"Successfully registered in consul\")\n    81\t\n    82\t\treturn obs.ServeGRPC(srv, lis, func() { s.Registry.Deregister(s.uuid) })\n    83\t}\n    84\t\n    85\t// Shutdown cleans up any processes\n    86\tfunc (s *Server) Shutdown() {\n    87\t\ts.Registry.Deregister(s.uuid)\n    88\t}\n    89\t\n    90\t// GiveRecommendation returns recommendations within a given requirement.\n    91\tfunc (s *Server) GetRecommendations(ctx context.Context, req *pb.Request) (*pb.Result, error) {\n    92\t\tres := new(pb.Result)\n    93\t\tlog.Trace().Msgf(\"GetRecommendations\")\n    94\t\n    95\t\tswitch req.Require {\n    96\t\tcase \"dis\":\n    97\t\t\tp1 := &geoindex.GeoPoint{Pid: \"\", Plat: req.Lat, Plon: req.Lon}\n    98\t\t\tres.HotelIds = s.best(func(h Hotel) float64 {\n    99\t\t\t\t// Closer is better.\n   100\t\t\t\treturn -float64(geoindex.Distance(p1, &geoindex.GeoPoint{Pid: \"\", Plat: h.HLat, Plon: h.HLon})) / 1000\n   101\t\t\t})\n   102\t\tcase \"rate\":\n   103\t\t\tres.HotelIds = s.best(func(h Hotel) float64 { return h.HRate })\n   104\t\tcase \"price\":\n   105\t\t\tres.HotelIds = s.best(func(h Hotel) float64 { return h.HPrice })\n   106\t\tdefault:\n   107\t\t\tlog.Warn().Msgf(\"Wrong require parameter: %v\", req.Require)\n   108\t\t}\n   109\t\n   110\t\treturn res, nil\n   111\t}\n   112\t\n   113\t// loadRecommendations loads hotel recommendations from mongodb.\n   114\tfunc loadRecommendations(client *mongo.Client) map[string]Hotel {\n   115\t\tcollection := client.Database(\"recommendation-db\").Collection(\"recommendation\")\n   116\t\tcurr, err := collection.Find(context.TODO(), bson.D{})\n   117\t\tif err != nil {\n   118\t\t\tlog.Error().Msgf(\"Failed get hotels data: \", err)\n   119\t\t}\n   120\t\n   121\t\tvar hotels []Hotel\n   122\t\tcurr.All(context.TODO(), &hotels)\n   123\t\tif err != nil {\n   124\t\t\tlog.Error().Msgf(\"Failed get hotels data: \", err)\n   125\t\t}\n   126\t\n   127\t\tprofiles := make(map[string]Hotel)\n   128\t\tfor _, hotel := range hotels {\n   129\t\t\tprofiles[hotel.HId] = hotel\n   130\t\t}\n   131\t\n   132\t\treturn profiles\n   133\t}\n   134\t\n   135\t// best returns the hotels with the highest score (all of them on a tie).\n   136\tfunc (s *Server) best(score func(Hotel) float64) []string {\n   137\t\ttop := math.Inf(-1)\n   138\t\tvar ids []string\n   139\t\tfor _, h := range s.hotels {\n   140\t\t\tswitch v := score(h); {\n   141\t\t\tcase v > top:\n   142\t\t\t\ttop, ids = v, []string{h.HId}\n   143\t\t\tcase v == top:\n   144\t\t\t\tids = append(ids, h.HId)\n   145\t\t\t}\n   146\t\t}\n   147\t\treturn ids\n   148\t}\n   149\t\n   150\ttype Hotel struct {\n   151\t\tHId    string  `bson:\"hotelId\"`\n   152\t\tHLat   float64 `bson:\"lat\"`\n   153\t\tHLon   float64 `bson:\"lon\"`\n   154\t\tHRate  float64 `bson:\"rate\"`\n   155\t\tHPrice float64 `bson:\"price\"`\n   156\t}\n[ref E20]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 404,
+   "ts": "2026-12-03T12:54:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "     1\tpackage main\n     2\t\n     3\timport (\n     4\t\t\"hotel/obs\"\n     5\t\t\"context\"\n     6\t\t\"fmt\"\n     7\t\t\"strconv\"\n     8\t\n     9\t\t\"github.com/rs/zerolog/log\"\n    10\t\t\"go.mongodb.org/mongo-driver/mongo\"\n    11\t)\n    12\t\n    13\ttype Hotel struct {\n    14\t\tHId    string  `bson:\"hotelId\"`\n    15\t\tHLat   float64 `bson:\"lat\"`\n    16\t\tHLon   float64 `bson:\"lon\"`\n    17\t\tHRate  float64 `bson:\"rate\"`\n    18\t\tHPrice float64 `bson:\"price\"`\n    19\t}\n    20\t\n    21\tfunc initializeDatabase(url string) (*mongo.Client, func()) {\n    22\t\tlog.Info().Msg(\"Generating test data...\")\n    23\t\n    24\t\tnewHotels := []interface{}{\n    25\t\t\tHotel{\"1\", 37.7867, -122.4112, 109.00, 150.00},\n    26\t\t\tHotel{\"2\", 37.7854, -122.4005, 139.00, 120.00},\n    27\t\t\tHotel{\"3\", 37.7834, -122.4071, 109.00, 190.00},\n    28\t\t\tHotel{\"4\", 37.7936, -122.3930, 129.00, 160.00},\n    29\t\t\tHotel{\"5\", 37.7831, -122.4181, 119.00, 140.00},\n    30\t\t\tHotel{\"6\", 37.7863, -122.4015, 149.00, 200.00},\n    31\t\t}\n    32\t\n    33\t\tfor i := 7; i <= 80; i++ {\n    34\t\t\trate := 135.00\n    35\t\t\trateInc := 179.00\n    36\t\t\thotelID := strconv.Itoa(i)\n    37\t\t\tlat := 37.7835 + float64(i)/500.0*3\n    38\t\t\tlon := -122.41 + float64(i)/500.0*4\n    39\t\n    40\t\t\tif i%3 == 0 {\n    41\t\t\t\tswitch i % 5 {\n    42\t\t\t\tcase 1:\n    43\t\t\t\t\trate = 120.00\n    44\t\t\t\t\trateInc = 140.00\n    45\t\t\t\tcase 2:\n    46\t\t\t\t\trate = 124.00\n    47\t\t\t\t\trateInc = 144.00\n    48\t\t\t\tcase 3:\n    49\t\t\t\t\trate = 132.00\n    50\t\t\t\t\trateInc = 158.00\n    51\t\t\t\tcase 4:\n    52\t\t\t\t\trate = 232.00\n    53\t\t\t\t\trateInc = 258.00\n    54\t\t\t\tdefault:\n    55\t\t\t\t\trate = 109.00\n    56\t\t\t\t\trateInc = 123.17\n    57\t\t\t\t}\n    58\t\t\t}\n    59\t\n    60\t\t\tnewHotels = append(\n    61\t\t\t\tnewHotels,\n    62\t\t\t\tHotel{hotelID, lat, lon, rate, rateInc},\n    63\t\t\t)\n    64\t\t}\n    65\t\n    66\t\turi := fmt.Sprintf(\"mongodb://%s\", url)\n    67\t\tlog.Info().Msgf(\"Attempting connection to %v\", uri)\n    68\t\n    69\t\topts := obs.ClientOptions(uri)\n    70\t\tclient, err := mongo.Connect(context.TODO(), opts)\n    71\t\tif err != nil {\n    72\t\t\tlog.Panic().Msg(err.Error())\n    73\t\t}\n    74\t\tlog.Info().Msg(\"Successfully connected to MongoDB\")\n    75\t\n    76\t\tcollection := client.Database(\"recommendation-db\").Collection(\"recommendation\")\n    77\t\t_, err = obs.SeedOnce(collection, newHotels, \"hotelId\")\n    78\t\tif err != nil {\n    79\t\t\tlog.Fatal().Msg(err.Error())\n    80\t\t}\n    81\t\tlog.Info().Msg(\"Successfully inserted test data into recommendation DB\")\n    82\t\n    83\t\treturn client, func() {\n    84\t\t\tif err := client.Disconnect(context.TODO()); err != nil {\n    85\t\t\t\tlog.Fatal().Msg(err.Error())\n    86\t\t\t}\n    87\t\t}\n    88\t}\n[ref E19]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 405,
+   "ts": "2026-12-03T12:54:59+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 406,
+   "ts": "2026-12-03T12:54:59+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "services/frontend/server.go",
+     "offset": 290,
+     "limit": 80
+    }
+   }
+  },
+  {
+   "id": 407,
+   "ts": "2026-12-03T12:54:59+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "recommend",
+     "path": "services/frontend/static",
+     "ignore_case": true
+    }
+   }
+  },
+  {
+   "id": 408,
+   "ts": "2026-12-03T12:54:59+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "   290\t\t}\n   291\t\n   292\t\t// Keep the available hotels. If availability could not be checked or found\n   293\t\t// nothing, show the nearby hotels anyway rather than an empty map.\n   294\t\tif errAvail == nil && len(avail.HotelId) > 0 {\n   295\t\t\topen := make(map[string]bool, len(avail.HotelId))\n   296\t\t\tfor _, id := range avail.HotelId {\n   297\t\t\t\topen[id] = true\n   298\t\t\t}\n   299\t\t\tkept := profileResp.Hotels[:0]\n   300\t\t\tfor _, h := range profileResp.Hotels {\n   301\t\t\t\tif open[h.Id] {\n   302\t\t\t\t\tkept = append(kept, h)\n   303\t\t\t\t}\n   304\t\t\t}\n   305\t\t\tprofileResp.Hotels = kept\n   306\t\t} else if errAvail != nil {\n   307\t\t\tlog.Warn().Msgf(\"SearchHandler CheckAvailability failed, showing all nearby hotels: %v\", errAvail)\n   308\t\t}\n   309\t\n   310\t\tjson.NewEncoder(w).Encode(geoJSONResponse(profileResp.Hotels))\n   311\t}\n   312\t\n   313\tfunc (s *Server) recommendHandler(w http.ResponseWriter, r *http.Request) {\n   314\t\tw.Header().Set(\"Access-Control-Allow-Origin\", \"*\")\n   315\t\tctx := r.Context()\n   316\t\n   317\t\tsLat, sLon := r.URL.Query().Get(\"lat\"), r.URL.Query().Get(\"lon\")\n   318\t\tif sLat == \"\" || sLon == \"\" {\n   319\t\t\thttp.Error(w, \"Please specify location params\", http.StatusBadRequest)\n   320\t\t\treturn\n   321\t\t}\n   322\t\tLat, _ := strconv.ParseFloat(sLat, 64)\n   323\t\tlat := float64(Lat)\n   324\t\tLon, _ := strconv.ParseFloat(sLon, 64)\n   325\t\tlon := float64(Lon)\n   326\t\n   327\t\trequire := r.URL.Query().Get(\"require\")\n   328\t\tif require != \"dis\" && require != \"rate\" && require != \"price\" {\n   329\t\t\thttp.Error(w, \"Please specify require params\", http.StatusBadRequest)\n   330\t\t\treturn\n   331\t\t}\n   332\t\n   333\t\t// recommend hotels\n   334\t\trecResp, err := s.recommendationClient.GetRecommendations(ctx, &recommendation.Request{\n   335\t\t\tRequire: require,\n   336\t\t\tLat:     float64(lat),\n   337\t\t\tLon:     float64(lon),\n   338\t\t})\n   339\t\tif err != nil {\n   340\t\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\n   341\t\t\treturn\n   342\t\t}\n   343\t\n   344\t\t// grab locale from query params or default to en\n   345\t\tlocale := r.URL.Query().Get(\"locale\")\n   346\t\tif locale == \"\" {\n   347\t\t\tlocale = \"en\"\n   348\t\t}\n   349\t\n   350\t\t// hotel profiles\n   351\t\tprofileResp, err := s.profileClient.GetProfiles(ctx, &profile.Request{\n   352\t\t\tHotelIds: recResp.HotelIds,\n   353\t\t\tLocale:   locale,\n   354\t\t})\n   355\t\tif err != nil {\n   356\t\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\n   357\t\t\treturn\n   358\t\t}\n   359\t\n   360\t\tjson.NewEncoder(w).Encode(geoJSONResponse(profileResp.Hotels))\n   361\t}\n   362\t\n   363\tfunc (s *Server) reviewHandler(w http.ResponseWriter, r *http.Request) {\n   364\t\tw.Header().Set(\"Access-Control-Allow-Origin\", \"*\")\n   365\t\tctx := r.Context()\n   366\t\n   367\t\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\n   368\t\tif username == \"\" || password == \"\" {\n   369\t\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\n[lines 290-369 of 763]\n[ref E21]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 409,
+   "ts": "2026-12-03T12:54:59+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "No matches.\n[ref E22]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 410,
+   "ts": "2026-12-03T12:55:02+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe core bug is already visible: `best()` picks the **highest** score, and for `require=price` the score is `h.HPrice` (server.go:105) \u2014 so \"cheapest\" returns the **most expensive**. Let me confirm the customer-facing UI/traffic actually uses `require=price`, and check for recent changes.\n\n\n"
+   }
+  },
+  {
+   "id": 411,
+   "ts": "2026-12-03T12:55:02+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "list_dir",
+    "args": {
+     "path": "services/frontend/static"
+    }
+   }
+  },
+  {
+   "id": 412,
+   "ts": "2026-12-03T12:55:02+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "cheapest|Cheapest|require=|require:|/recommendations",
+     "ignore_case": true,
+     "path": "services"
+    }
+   }
+  },
+  {
+   "id": 413,
+   "ts": "2026-12-03T12:55:02+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "list_dir",
+    "result": "services/frontend/static/stylesheets/\nservices/frontend/static/index.html (1489 B)\n[ref E23]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 414,
+   "ts": "2026-12-03T12:55:02+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/server.go:99:\tmux.Handle(\"/recommendations\", obs.HTTP(\"/recommendations\", http.HandlerFunc(s.recommendHandler)))\nservices/frontend/server.go:335:\t\tRequire: require,\n\n[ref E24]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 415,
+   "ts": "2026-12-03T12:55:04+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n"
+   }
+  },
+  {
+   "id": 416,
+   "ts": "2026-12-03T12:55:04+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "services/frontend/static/index.html"
+    }
+   }
+  },
+  {
+   "id": 417,
+   "ts": "2026-12-03T12:55:04+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "     1\t<!DOCTYPE html>\n     2\t<html dir=\"ltr\">\n     3\t<head>\n     4\t    <meta charset=\"utf-8\">\n     5\t    <title>Hotels</title>\n     6\t    <link rel=\"stylesheet\" href=\"/stylesheets/main.css\">\n     7\t</head>\n     8\t<body>\n     9\t    <div id=\"map\"></div>\n    10\t    <script>\n    11\t        var points = {};\n    12\t        points['San Francisco'] = [37.7879, -122.4075]\n    13\t        points['Los Angeles'] = [37.7879, -122.4075]\n    14\t\n    15\t        function initMap() {\n    16\t            var infowindow = new google.maps.InfoWindow();\n    17\t\n    18\t            var map = new google.maps.Map(document.getElementById('map'), {\n    19\t                zoom: 13,\n    20\t                center: new google.maps.LatLng(\n    21\t                    points['San Francisco'][0], \n    22\t                    points['San Francisco'][1]\n    23\t                )\n    24\t            });\n    25\t\n    26\t            google.maps.event.addListener(map, 'click', function () {\n    27\t                infowindow.close();\n    28\t            });\n    29\t\n    30\t            map.data.addListener('click', function (event) {\n    31\t                infowindow.setContent(event.feature.getProperty('name') + \"<br>\" + event.feature.getProperty('phone_number'));\n    32\t                infowindow.setPosition(event.latLng);\n    33\t                infowindow.setOptions({ pixelOffset: new google.maps.Size(0, -34) });\n    34\t                infowindow.open(map);\n    35\t            });\n    36\t\n    37\t            map.data.loadGeoJson('/hotels?inDate=2015-04-09&outDate=2015-04-10&lat=37.7749&lon=-122.4194');\n    38\t        }\n    39\t    </script>\n    40\t    <script type=\"text/javascript\" src=\"http://maps.google.com/maps/api/js?sensor=false&callback=initMap\" async defer></script>\n    41\t</body>\n    42\t</html>\n[ref E25]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 418,
+   "ts": "2026-12-03T12:55:06+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe built-in UI doesn't call /recommendations \u2014 the traffic generator is the one who does. Let me check which `require` value it's using, and take a look at the recommendation service's journal.\n\n\n"
+   }
+  },
+  {
+   "id": 419,
+   "ts": "2026-12-03T12:55:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "source": "journal:hotel@recommendation.service",
+     "pattern": "require|GetRecommendations|error|Error",
+     "last": 40,
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 420,
+   "ts": "2026-12-03T12:55:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "run_script",
+    "args": {
+     "language": "bash",
+     "code": "grep -n -i \"recommend\" /opt/hotel-traffic/hotel-traffic.py | head -40"
+    }
+   }
+  },
+  {
+   "id": 421,
+   "ts": "2026-12-03T12:55:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@recommendation.service on vps2\nERROR running `journalctl -u hotel@recommendation.service --no-pager -q -o short-iso -g 'require|GetRecommendations|error|Error' --case-sensitive=false -n 40`: exit 1: \n[ref E27]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 422,
+   "ts": "2026-12-03T12:55:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "run_script",
+    "result": "[exit 0]\n[stderr]\ngrep: /opt/hotel-traffic/hotel-traffic.py: No such file or directory\n\n[ref E26]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 423,
+   "ts": "2026-12-03T12:55:08+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 424,
+   "ts": "2026-12-03T12:55:08+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -n -i \"recommend\" /opt/hotel-traffic/hotel-traffic.py | head -40",
+     "vps": "mon"
+    }
+   }
+  },
+  {
+   "id": 425,
+   "ts": "2026-12-03T12:55:08+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "pattern": "Wrong require|GetRecommendations",
+     "source": "journal:hotel@recommendation.service",
+     "last": 20,
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 426,
+   "ts": "2026-12-03T12:55:08+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n3:recommendations 39%, login 0.5%, reservation 0.5%) at a steady rate, plus short user\n52:             \"/recommendations?require=price\", \"/reservation?hotelId=1\", \"/xmlrpc.php\"]\n102:def recommend():\n105:    return call(\"recommend\", \"GET\", \"/recommendations\", {\"require\": req, \"lat\": lat, \"lon\": lon})\n136:        recommend()\n\n[ref E28]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 427,
+   "ts": "2026-12-03T12:55:08+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@recommendation.service on vps2\nERROR running `journalctl -u hotel@recommendation.service --no-pager -q -o short-iso -g 'Wrong require|GetRecommendations' --case-sensitive=false -n 20`: exit 1: \n[ref E29]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 428,
+   "ts": "2026-12-03T12:55:11+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe traffic generator's `/recommendations` call uses a variable `req`. Let me see which values it picks, and confirm the journal is empty for \"Wrong require\" (it is \u2014 no matches, exit 1).\n\n"
+   }
+  },
+  {
+   "id": 429,
+   "ts": "2026-12-03T12:55:11+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "sed -n '95,140p' /opt/hotel-traffic/hotel-traffic.py",
+     "vps": "mon"
+    }
+   }
+  },
+  {
+   "id": 430,
+   "ts": "2026-12-03T12:55:11+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\ndef search():\n    d_in, d_out = dates(15)\n    lat, lon = location()\n    return call(\"search\", \"GET\", \"/hotels\", {\"inDate\": d_in, \"outDate\": d_out, \"lat\": lat, \"lon\": lon})\n\n\ndef recommend():\n    lat, lon = location()\n    req = random.choice([\"dis\", \"rate\", \"price\"])\n    return call(\"recommend\", \"GET\", \"/recommendations\", {\"require\": req, \"lat\": lat, \"lon\": lon})\n\n\ndef login():\n    u, p = user()\n    return call(\"login\", \"POST\", \"/user\", {\"username\": u, \"password\": p})\n\n\ndef reserve():\n    d_in, d_out = dates(5)\n    u, p = user()\n    return call(\"reserve\", \"POST\", \"/reservation\", {\n        \"inDate\": d_in, \"outDate\": d_out, \"hotelId\": random.randint(1, 80),\n        \"customerName\": u, \"username\": u, \"password\": p, \"number\": 1})\n\n\ndef mixed():\n    # About 3% of visitors give up mid-request and about 2% are bots or broken links: normal web noise.\n    n = random.random()\n    if n < 0.03:\n        d_in, d_out = dates(15)\n        lat, lon = location()\n        impatient(\"/hotels\", {\"inDate\": d_in, \"outDate\": d_out, \"lat\": lat, \"lon\": lon})\n        return\n    if n < 0.05:\n        bot()\n        return\n    c = random.random()\n    if c < 0.6:\n        search()\n    elif c < 0.99:\n        recommend()\n    elif c < 0.995:\n        login()\n    else:\n        reserve()\n\n[ref E30]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 431,
+   "ts": "2026-12-03T12:55:18+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI have strong code evidence. Let me confirm the live data and check whether this is a longstanding bug or a recent change.\n\n\n"
+   }
+  },
+  {
+   "id": 432,
+   "ts": "2026-12-03T12:55:18+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "mongosh --port 27020 --quiet --eval 'db.getSiblingDB(\"recommendation-db\").recommendation.aggregate([{$group:{_id:null,n:{$sum:1},minP:{$min:\"$price\"},maxP:{$max:\"$price\"}}}]).toArray(); print(\"TOP5_BY_MAXPRICE:\"); db.getSiblingDB(\"recommendation-db\").recommendation.find().sort({price:-1}).limit(5).forEach(d=>print(d.hotelId,d.price,d.rate));' 2>&1 | head -30",
+     "vps": "vps3"
+    }
+   }
+  },
+  {
+   "id": 433,
+   "ts": "2026-12-03T12:55:18+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ls -la --time-style=long-iso /opt/hotel/current/bin/recommendation; stat -c '%y' /opt/hotel/current/bin/recommendation",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 434,
+   "ts": "2026-12-03T12:55:18+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: only 'mongosh --version' style calls are allowed",
+    "is_error": true
+   }
+  },
+  {
+   "id": 435,
+   "ts": "2026-12-03T12:55:18+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n-rwxr-xr-x 1 root root 17498372 2026-12-02 17:25 /opt/hotel/current/bin/recommendation\n2026-12-02 17:25:31.000000000 +0000\n\n[ref E31]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 436,
+   "ts": "2026-12-03T12:55:25+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe binary was rebuilt 2026-12-02. Let me check the recommendation process start time and whether a recent deploy could have introduced this, plus confirm the in-memory data loaded.\n\n\n"
+   }
+  },
+  {
+   "id": 437,
+   "ts": "2026-12-03T12:55:25+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "systemctl show hotel@recommendation -p MainPID -p ActiveEnterTimestamp -p ExecMainStartTimestamp -p FragmentPath 2>/dev/null; echo ---; ls -la --time-style=long-iso /opt/hotel/ 2>/dev/null; echo --- current ---; ls -la --time-style=long-iso /opt/hotel/current/bin/ | head",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 438,
+   "ts": "2026-12-03T12:55:25+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "last": 12,
+     "source": "journal:hotel@recommendation.service",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 439,
+   "ts": "2026-12-03T12:55:25+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nMainPID=13636\nExecMainStartTimestamp=Thu 2026-12-03 08:11:19 UTC\nFragmentPath=/etc/systemd/system/hotel@.service\nActiveEnterTimestamp=Thu 2026-12-03 08:11:19 UTC\n---\ntotal 12\ndrwxr-xr-x 3 root root 4096 2026-12-02 17:25 .\ndrwxr-xr-x 3 root root 4096 2026-12-02 17:44 ..\nlrwxrwxrwx 1 root root   18 2026-12-02 17:25 current -> /opt/hotel/d220b59\ndrwxr-xr-x 3 root root 4096 2026-12-02 17:25 d220b59\n--- current ---\ntotal 183376\ndrwxr-xr-x 2 root root     4096 2026-12-02 17:25 .\ndrwxr-xr-x 3 root root     4096 2026-12-02 17:25 ..\n-rwxr-xr-x 1 root root 17568004 2026-12-02 17:25 attractions\n-rwxr-xr-x 1 root root 16482564 2026-12-02 17:25 frontend\n-rwxr-xr-x 1 root root 17543428 2026-12-02 17:25 geo\n-rwxr-xr-x 1 root root 17555716 2026-12-02 17:25 profile\n-rwxr-xr-x 1 root root 17555716 2026-12-02 17:25 rate\n-rwxr-xr-x 1 root root 17498372 2026-12-02 17:25 recommendation\n-rwxr-xr-x 1 root root 14754052 2026-12-02 17:25 report\n\n[ref E33]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 440,
+   "ts": "2026-12-03T12:55:25+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@recommendation.service on vps2 (journald: every line has its time)\n(no matching lines)\n[ref E32]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 441,
+   "ts": "2026-12-03T12:55:42+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 442,
+   "ts": "2026-12-03T12:55:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "curl -s \"http://127.0.0.1:5000/recommendations?require=price&lat=37.7879&lon=-122.4075\" | python3 -c \"import json,sys; d=json.load(sys.stdin); print(json.dumps(d)[:1200])\"",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 443,
+   "ts": "2026-12-03T12:55:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "curl -s \"http://127.0.0.1:5000/recommendations?require=rate&lat=37.7879&lon=-122.4075\" | python3 -c \"import json,sys; d=json.load(sys.stdin); print(json.dumps(d)[:600])\"",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 444,
+   "ts": "2026-12-03T12:55:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: 'curl' is never allowed on a server (it can write, delete, run code or reach the network)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 445,
+   "ts": "2026-12-03T12:55:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: 'curl' is never allowed on a server (it can write, delete, run code or reach the network)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 446,
+   "ts": "2026-12-03T12:55:56+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nCode path confirmed and service is healthy. Let me verify the API is actually serving these responses (200s, not errors) via metrics, and check the frontend response shape.\n\n\n"
+   }
+  },
+  {
+   "id": 447,
+   "ts": "2026-12-03T12:55:56+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (code) (rate(http_requests_total{service=\"frontend\",route=\"/recommendations\"}[30m]))"
+    }
+   }
+  },
+  {
+   "id": 448,
+   "ts": "2026-12-03T12:55:56+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "func geoJSONResponse",
+     "path": "services/frontend",
+     "context": 12
+    }
+   }
+  },
+  {
+   "id": 449,
+   "ts": "2026-12-03T12:55:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "3 series\n{code=200} = 5.065 (at 12:55:56)\n{code=400} = 0.02618 (at 12:55:56)\n{code=500} = 0 (at 12:55:56)\n[ref E34]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 450,
+   "ts": "2026-12-03T12:55:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/server.go-707-\tjson.NewEncoder(w).Encode(res)\nservices/frontend/server.go-708-}\nservices/frontend/server.go-709-\nservices/frontend/server.go-710-// return a geoJSON response that allows google map to plot points directly on map\nservices/frontend/server.go-711-// https://developers.google.com/maps/documentation/javascript/datalayer#sample_geojson\nservices/frontend/server.go:712:func geoJSONResponse(hs []*profile.Hotel) map[string]interface{} {\nservices/frontend/server.go-713-\tfs := []interface{}{}\nservices/frontend/server.go-714-\nservices/frontend/server.go-715-\tfor _, h := range hs {\nservices/frontend/server.go-716-\t\tfs = append(fs, map[string]interface{}{\nservices/frontend/server.go-717-\t\t\t\"type\": \"Feature\",\n\n[ref E35]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 451,
+   "ts": "2026-12-03T12:56:06+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nAPI is healthy (5 req/s, 200s, 0 errors) \u2014 the problem is semantic, not a failure. Let me confirm the profile service preserves order (no re-sort) and check for recent code changes.\n\n\n"
+   }
+  },
+  {
+   "id": 452,
+   "ts": "2026-12-03T12:56:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "func.*GetProfiles",
+     "path": "services/profile",
+     "context": 30
+    }
+   }
+  },
+  {
+   "id": 453,
+   "ts": "2026-12-03T12:56:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "cd /opt/hotel/current 2>/dev/null && git log --oneline -5 -- services/recommendation/server.go 2>/dev/null || echo \"no git in deploy path\"",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 454,
+   "ts": "2026-12-03T12:56:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/profile/proto/profile_grpc.pb.go-35-\nservices/profile/proto/profile_grpc.pb.go-36-func NewProfileClient(cc grpc.ClientConnInterface) ProfileClient {\nservices/profile/proto/profile_grpc.pb.go-37-\treturn &profileClient{cc}\nservices/profile/proto/profile_grpc.pb.go-38-}\nservices/profile/proto/profile_grpc.pb.go-39-\nservices/profile/proto/profile_grpc.pb.go:40:func (c *profileClient) GetProfiles(ctx context.Context, in *Request, opts ...grpc.CallOption) (*Result, error) {\nservices/profile/proto/profile_grpc.pb.go-41-\tout := new(Result)\nservices/profile/proto/profile_grpc.pb.go-42-\terr := c.cc.Invoke(ctx, Profile_GetProfiles_FullMethodName, in, out, opts...)\nservices/profile/proto/profile_grpc.pb.go-43-\tif err != nil {\nservices/profile/proto/profile_grpc.pb.go-44-\t\treturn nil, err\nservices/profile/proto/profile_grpc.pb.go-45-\t}\n--\nservices/profile/proto/profile_grpc.pb.go-56-\nservices/profile/proto/profile_grpc.pb.go-57-// UnimplementedProfileServer must be embedded to have forward compatible implementations.\nservices/profile/proto/profile_grpc.pb.go-58-type UnimplementedProfileServer struct {\nservices/profile/proto/profile_grpc.pb.go-59-}\nservices/profile/proto/profile_grpc.pb.go-60-\nservices/profile/proto/profile_grpc.pb.go:61:func (UnimplementedProfileServer) GetProfiles(context.Context, *Request) (*Result, error) {\nservices/profile/proto/profile_grpc.pb.go-62-\treturn nil, status.Errorf(codes.Unimplemented, \"method GetProfiles not implemented\")\nservices/profile/proto/profile_grpc.pb.go-63-}\nservices/profile/proto/profile_grpc.pb.go-64-func (UnimplementedProfileServer) mustEmbedUnimplementedProfileServer() {}\nservices/profile/proto/profile_grpc.pb.go-65-\nservices/profile/proto/profile_grpc.pb.go-66-// UnsafeProfileServer may be embedded to opt out of forward compatibility for this service.\n--\nservices/profile/proto/profile_grpc.pb.go-72-\nservices/profile/proto/profile_grpc.pb.go-73-func RegisterProfileServer(s grpc.ServiceRegistrar, srv ProfileServer) {\nservices/profile/proto/profile_grpc.pb.go-74-\ts.RegisterService(&Profile_ServiceDesc, srv)\nservices/profile/proto/profile_grpc.pb.go-75-}\nservices/profile/proto/profile_grpc.pb.go-76-\nservices/profile/proto/profile_grpc.pb.go:77:func _Profile_GetProfiles_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {\nservices/profile/proto/profile_grpc.pb.go-78-\tin := new(Request)\nservices/profile/proto/profile_grpc.pb.go-79-\tif err := dec(in); err != nil {\nservices/profile/proto/profile_grpc.pb.go-80-\t\treturn nil, err\nservices/profile/proto/profile_grpc.pb.go-81-\t}\nservices/profile/proto/profile_grpc.pb.go-82-\tif interceptor == nil {\n--\nservices/profile/server.go-87-func (s *Server) Shutdown() {\nservices/profile/server.go-88-\ts.Registry.Deregister(s.uuid)\nservices/profile/server.go-89-}\nservices/profile/server.go-90-\nservices/profile/server.go-91-// GetProfiles returns hotel profiles for requested IDs\nservices/profile/server.go:92:func (s *Server) GetProfiles(ctx context.Context, req *pb.Request) (*pb.Result, error) {\nservices/profile/server.go-93-\tlog.Trace().Msgf(\"In GetProfiles\")\nservices/profile/server.go-94-\nservices/profile/server.go-95-\tvar wg sync.WaitGroup\nservices/profile/server.go-96-\tvar mutex sync.Mutex\nservices/profile/server.go-97-\n\n[ref E36]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 455,
+   "ts": "2026-12-03T12:56:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: only 'git --version' style calls are allowed",
+    "is_error": true
+   }
+  },
+  {
+   "id": 456,
+   "ts": "2026-12-03T12:56:08+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nLet me confirm GetProfiles doesn't re-sort the returned hotels (order preservation).\n\n"
+   }
+  },
+  {
+   "id": 457,
+   "ts": "2026-12-03T12:56:08+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "limit": 55,
+     "offset": 92,
+     "path": "services/profile/server.go"
+    }
+   }
+  },
+  {
+   "id": 458,
+   "ts": "2026-12-03T12:56:08+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "    92\tfunc (s *Server) GetProfiles(ctx context.Context, req *pb.Request) (*pb.Result, error) {\n    93\t\tlog.Trace().Msgf(\"In GetProfiles\")\n    94\t\n    95\t\tvar wg sync.WaitGroup\n    96\t\tvar mutex sync.Mutex\n    97\t\n    98\t\t// one hotel should only have one profile\n    99\t\thotelIds := make([]string, 0)\n   100\t\tprofileMap := make(map[string]struct{})\n   101\t\tfor _, hotelId := range req.HotelIds {\n   102\t\t\thotelIds = append(hotelIds, hotelId)\n   103\t\t\tprofileMap[hotelId] = struct{}{}\n   104\t\t}\n   105\t\n   106\t\tmemSpan, _ := opentracing.StartSpanFromContext(ctx, \"memcached_get_profile\")\n   107\t\tmemSpan.SetTag(\"span.kind\", \"client\")\n   108\t\tresMap, err := s.MemcClient.GetMulti(hotelIds)\n   109\t\tobs.CacheMulti(len(hotelIds), len(resMap), err, memcache.ErrCacheMiss)\n   110\t\tmemSpan.Finish()\n   111\t\n   112\t\tres := new(pb.Result)\n   113\t\thotels := make([]*pb.Hotel, 0)\n   114\t\n   115\t\tif err != nil && err != memcache.ErrCacheMiss {\n   116\t\t\tlog.Panic().Msgf(\"Tried to get hotelIds [%v], but got memmcached error = %s\", hotelIds, err)\n   117\t\t} else {\n   118\t\t\tfor hotelId, item := range resMap {\n   119\t\t\t\tprofileStr := string(item.Value)\n   120\t\t\t\tlog.Trace().Msgf(\"memc hit with %v\", profileStr)\n   121\t\n   122\t\t\t\thotelProf := new(pb.Hotel)\n   123\t\t\t\tjson.Unmarshal(item.Value, hotelProf)\n   124\t\t\t\thotels = append(hotels, hotelProf)\n   125\t\t\t\tdelete(profileMap, hotelId)\n   126\t\t\t}\n   127\t\n   128\t\t\twg.Add(len(profileMap))\n   129\t\t\tfor hotelId := range profileMap {\n   130\t\t\t\tgo func(hotelId string) {\n   131\t\t\t\t\tvar hotelProf *pb.Hotel\n   132\t\n   133\t\t\t\t\tcollection := s.MongoClient.Database(\"profile-db\").Collection(\"hotels\")\n   134\t\n   135\t\t\t\t\tmongoSpan, _ := opentracing.StartSpanFromContext(ctx, \"mongo_profile\")\n   136\t\t\t\t\tmongoSpan.SetTag(\"span.kind\", \"client\")\n   137\t\t\t\t\terr := collection.FindOne(context.TODO(), bson.D{{\"id\", hotelId}}).Decode(&hotelProf)\n   138\t\t\t\t\tmongoSpan.Finish()\n   139\t\n   140\t\t\t\t\tif err != nil {\n   141\t\t\t\t\t\tlog.Error().Msgf(\"Failed get hotels data: \", err)\n   142\t\t\t\t\t}\n   143\t\n   144\t\t\t\t\tmutex.Lock()\n   145\t\t\t\t\thotels = append(hotels, hotelProf)\n   146\t\t\t\t\tmutex.Unlock()\n[lines 92-146 of 165]\n[ref E37]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 459,
+   "ts": "2026-12-03T12:56:21+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI have conclusive evidence. Let me record the plan and finalize.\n\nThe root cause is clear:\n- `/recommendations?require=price` (the \"cheapest hotels\" feature) \u2192 frontend `recommendHandler` (server.go:327-338) passes `require=price` to the recommendation gRPC.\n- `GetRecommendations` (services/recommendation/server.go:104-105): for `\"price\"` it calls `s.best(func(h) { return h.HPrice })`.\n- `best()` (server.go:136-148) returns the hotels with the **highest** score (`v > top`, starting from `-Inf`). So scoring by raw `HPrice` returns the **most expensive** hotels, not the cheapest.\n- Contrast with the `\"dis\"` case (line 100), which correctly **negates** distance so closer = higher score. The `\"price\"` case is missing the negation (should be `-h.HPrice`).\n- Seeded data (db.go) has prices ranging 120\u2013258; `best()` returns the 258-priced hotels (the expensive ones). API is healthy (200s, ~5 req/s, 0 errors) \u2014 this is a pure logic/semantic bug, not a failure.\n\n"
+   }
+  },
+  {
+   "id": 460,
+   "ts": "2026-12-03T12:56:21+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "step": "Scope: customer 'cheapest' maps to /recommendations?require=price (frontend recommendHandler)",
+       "status": "done",
+       "ref": "E21"
+      },
+      {
+       "step": "H1: recommendation service returns wrong set for price - confirm best() picks highest price (missing negation)",
+       "status": "done",
+       "ref": "E20"
+      },
+      {
+       "step": "H2: data/seed prices actually have spread so 'most expensive' is visibly expensive",
+       "status": "done",
+       "ref": "E19"
+      },
+      {
+       "step": "H3: is it a failure/500 or recent change? API healthy 200s, service up since 08:11, logic bug not failure",
+       "status": "done",
+       "ref": "E34"
+      },
+      {
+       "step": "Confirm profile.GetProfiles does not re-sort (order/set preserved, not the cause)",
+       "status": "done",
+       "ref": "E37"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 461,
+   "ts": "2026-12-03T12:56:21+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Scope: customer 'cheapest' maps to /recommendations?require=price (frontend recommendHandler) (E21)\n[x] H1: recommendation service returns wrong set for price - confirm best() picks highest price (missing negation) (E20)\n[x] H2: data/seed prices actually have spread so 'most expensive' is visibly expensive (E19)\n[x] H3: is it a failure/500 or recent change? API healthy 200s, service up since 08:11, logic bug not failure (E34)\n[x] Confirm profile.GetProfiles does not re-sort (order/set preserved, not the cause) (E37)",
+    "is_error": false
+   }
+  },
+  {
+   "id": 462,
+   "ts": "2026-12-03T12:56:38+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've completed all the investigation steps, so I'm submitting the report now. The customer-facing \"cheapest hotels\" feature maps to `/recommendations?require=price`, and the root cause is the inverted scoring in `best()` in the recommendation service.\n\n"
+   }
+  },
+  {
+   "id": 463,
+   "ts": "2026-12-03T12:56:38+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "submit_report",
+    "args": {
+     "verdict": "root_cause",
+     "confidence": 0.93,
+     "title": "\"Cheapest hotels\" returns the most expensive: price scoring not inverted in recommendation.best()",
+     "summary": "The \"cheapest hotels\" recommendation is the frontend route `GET /recommendations?require=price`. The frontend passes `require` straight through to the recommendation gRPC service (services/frontend/server.go:327-338), which serves from an in-memory snapshot of recommendation-db. In `GetRecommendations` (services/recommendation/server.go:104-105), the `price` case scores each hotel as its raw `HPrice`. The `best()` helper (services/recommendation/server.go:136-148) keeps the hotels with the **highest** score (starts at `-Inf`, replaces on `v > top`). So `require=price` returns the hotels with the **highest** prices instead of the lowest \u2014 customers asking for \"cheapest\" are shown the expensive ones (seeded data prices range 120\u2013258, so the returned set is the 200\u2013258 tier). The `dis` case at server.go:100 correctly negates its score (closer = higher); the `price` case is missing the negation. This is a deterministic logic bug, not a failure: the endpoint is healthy (\u22485 req/s, all 200s, zero 500s; service up since 08:11, no errors in journal). The profile lookup that follows does not re-sort or filter the set, so the wrong hotels reach the client.",
+     "evidence": [
+      {
+       "ref": "E20",
+       "kind": "code",
+       "detail": "services/recommendation/server.go:104-105: case \"price\" -> s.best(func(h Hotel) float64 { return h.HPrice }); best() at 136-148 keeps highest score (top := math.Inf(-1); v > top replaces, v == top appends). Contrast line 100: dis case negates distance. Raw positive price therefore selects the most expensive hotels.",
+       "quote": "res.HotelIds = s.best(func(h Hotel) float64 { return h.HPrice })"
+      },
+      {
+       "ref": "E19",
+       "kind": "code",
+       "detail": "cmd/recommendation/db.go seeds 80 test hotels with prices/rates spread over 109\u2013258 (e.g. hotel 6: rate 149, price 200; generated i%3==0 && i%5==4: rate 232, price 258). So the 'best-priced' set returned is visibly the expensive tier \u2014 matches the customer complaint.",
+       "quote": "Hotel{\"6\", 37.7863, -122.4015, 149.00, 200.00},"
+      },
+      {
+       "ref": "E21",
+       "kind": "code",
+       "detail": "services/frontend/server.go:313-361 recommendHandler: validates require in {dis,rate,price}, forwards Require to recommendation.GetRecommendations, then profile.GetProfiles on the returned HotelIds and encodes geoJSON. No re-ranking client-side \u2014 the wrong set from the recommendation service is exactly what the customer sees.",
+       "quote": "recResp, err := s.recommendationClient.GetRecommendations(ctx, &recommendation.Request{"
+      },
+      {
+       "ref": "E34",
+       "kind": "metric",
+       "detail": "Prometheus: rate of http_requests_total{service=\"frontend\",route=\"/recommendations\"}[30m] \u2014 code 200 \u2248 5.07/s, code 400 \u2248 0.026/s, code 500 = 0. Endpoint is healthy; the bug is semantic, not a failure.",
+       "quote": "{code=200} = 5.065 (at 12:55:56)"
+      },
+      {
+       "ref": "E37",
+       "kind": "code",
+       "detail": "services/profile/server.go:92-146 GetProfiles: collects profile docs for the requested ids (memcached GetMulti + mongo FindOne) and appends them to a slice; no sorting or price-based filtering. Rules out the profile service as the place the wrong hotels come from.",
+       "quote": "hotels = append(hotels, hotelProf)"
+      },
+      {
+       "ref": "E33",
+       "kind": "command",
+       "detail": "hotel@recommendation on vps2: MainPID=13636, ExecMainStartTimestamp 2026-12-03 08:11:19 UTC, binary at /opt/hotel/current (=d220b59) built 2026-12-02. Service is up and stable; the code in the copy matches the deployed revision, so the bug has been live at least since the 12-02 deploy. (No git history available on the server to pinpoint an earlier start.)",
+       "quote": "ExecMainStartTimestamp=Thu 2026-12-03 08:11:19 UTC"
+      }
+     ],
+     "recommendation": "Fix the price scoring in services/recommendation/server.go:105 so the lowest price wins. Minimal change: make the score `return -h.HPrice` (mirroring the `dis` case at line 100, which negates so closer = higher score). Cleaner alternative: add a direction flag to `best()` (min vs max) and use it for the price case, keeping `rate` as max. `rate` (highest rating = best) and `dis` are already correct. After the change, rebuild the recommendation binary and restart hotel@recommendation (systemd on vps2) \u2014 the hotels map is loaded once at startup (loadRecommendations, server.go:114) and never refreshed, so the running process will keep serving the old behavior until restarted. Also worth noting in the fix review: hotels missing a price field (HPrice=0) would suddenly appear \"cheapest\" once negated \u2014 verify the seeded/stored data always has price > 0.",
+     "services": [
+      "hotel recommendation",
+      "hotel frontend",
+      "hotel profile"
+     ]
+    }
+   }
+  },
+  {
+   "id": 464,
+   "ts": "2026-12-03T12:56:38+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "submit_report",
+    "result": "report saved; the investigation is finished.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 465,
+   "ts": "2026-12-03T12:56:38+00:00",
+   "type": "info",
+   "content": {
+    "message": "report submitted: root_cause"
+   }
+  }
+ ]
+}

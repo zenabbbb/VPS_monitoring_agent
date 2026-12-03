@@ -1,0 +1,773 @@
+{
+ "markdown": "# Service hotel rate (Level 2)\n\ngRPC service returning hotel rate plans (Rate/GetRates); cache-aside via memcached, source of truth rate-db on vps3.\n\n- code_folder: cmd/rate; config: /etc/hotel/config.json, /etc/hotel/rate.env; deploy_path: /opt/hotel/current/bin/rate (systemd unit hotel@rate on vps2); entry_point: no (gRPC only); grpc_port: 8084; language: Go (gRPC); logs: [\"journalctl -u hotel@rate\"]; metrics: prometheus job=hotel instance vps2:9…\n\n## Entry points\n### backend_route\n- **Rate/GetRates** `hotel-rate:route:Rate/GetRates` [services/rate/server.go:92]: Only business route: returns rate plans for a list of hotel ids (inDate/outDate accepted in Request but never used by the handler).\n  - answers: starts; evidence: services/rate/proto/rate.proto; services/rate/server.go:92; search calls it: services/search/server.go:148; handler: (*Server).GetRates in services/rate/server.go:92; method: gRPC unary; path: /rate.Rate/GetRates\n  - passes through: rate.Server, obs.ServerInterceptor\n  - uses: memcached rate cache (vps2:11211) (call), memcached rate cache (write), rate-db.inventory (read)\n- **gRPC health** `hotel-rate:route:health` [obs/lifecycle.go:21]: Standard gRPC health service registered by shared obs.ServeGRPC; used by consul's gRPC service check.\n  - answers: starts; evidence: obs/lifecycle.go:19-22; consul registration check uses GRPC type (registry/registry.go:90-94); handler: grpc health service (google.golang.org/grpc/health)\n\n## Components\n### client\n- **registry.Client (consul)** `hotel-rate:comp:registry` [registry/registry.go:26]: Consul agent client: Register srv-rate (id=uuid, gRPC health check every 5s) and Deregister on shutdown.\n  - answers: passes; class: registry.Client; evidence: registry/registry.go:77-103\n  - uses: consul agent (vps1:8500) (call)\n\n### middleware\n- **obs.ServerInterceptor** `hotel-rate:comp:interceptor` [obs/interceptors.go:40]: Shared unary interceptor: in-flight gauge, panic recovery, request/duration metrics, error logging on non-OK status.\n  - answers: passes; evidence: obs/interceptors.go:40-61; covers: all gRPC entry points\n\n### service_class\n- **rate.Server** `hotel-rate:comp:RateServer` [services/rate/server.go:31]: The gRPC server struct: consul registration, listen, GetRates cache-aside logic.\n  - class: rate.Server; evidence: services/rate/server.go:31-89; flows: Run(): registers srv-rate in consul with gRPC check (5s interval, deregister after 30m critical); keepalive timeout 120s; TLS only if TLS env set; GetRates(): memcached GetMulti on keys rate:<hotelId>; per-miss goroutine does FULL c…\n  - uses: jaeger agent (mon:6831/udp) (publish), rate-db mongod (vps3:27019) (call), rate-db.inventory (write)\n\n## Resources\n### cache\n- **memcached rate cache** `hotel-rate:cache:rate` [services/rate/server.go:205]: Memcached cache-aside store for rate plans per hotel.\n  - answers: stores; evidence: services/rate/server.go:111 (GetMulti), :175 (Set); cacheKey/cacheKeyPrefix/cacheTTL at :204-209; key_pattern: rate:<hotelId>; note: value = json-per-line RatePlan for that hotel; TTL 45 days so price changes in rate-db appear without a flush; Set is fire-and-forget gorout…\n\n### config_file\n- **/etc/hotel/config.json (rate keys)** `hotel-rate:cfg:config.json` [cmd/rate/main.go:24]: Main config file (path from $HOTEL_CONFIG or config.json) providing port, mongo URI and memcached address.\n  - answers: settings; evidence: cmd/rate/main.go:24,37,42,45-46; live keys verified on vps2 (sudo grep): RatePort=8084, RateMemcAddress=vps2:11211, RateMongoAddress=rate:<masked>@vps3:27019/?authSource=admin; keys_used: [\"RatePort (listen port)\", \"RateIP (register address)\", \"RateMongoAddress (mongo UR…\n\n### external_api\n- **consul agent (vps1:8500)** `hotel-rate:api:consul` [cmd/rate/main.go:62]: Consul registration endpoint for service discovery.\n  - answers: calls; evidence: cmd/rate/main.go:62; registry/registry.go:77-103; host: vps1:8500 (10.97.0.126); protocol: HTTP (consul agent API); target_service: consul; uses: register srv-rate at start, deregister on stop; address from consulAddress in /etc/hotel/config.json (or -consuladdr flag)\n- **jaeger agent (mon:6831/udp)** `hotel-rate:api:jaeger` [cmd/rate/main.go:55]: Jaeger span reporting endpoint.\n  - answers: calls; evidence: cmd/rate/main.go:55; spans at services/rate/server.go:104,142; host: mon:6831/udp (10.97.0.215); protocol: UDP (jaeger thrift reporter); target_service: jaeger; uses: span reporting (memcached_get_multi_rate, mongo_rate spans; otgrpc interceptor on all handlers); address fr…\n- **memcached rate cache (vps2:11211)** `hotel-rate:api:memcached` [services/rate/server.go:111]: Memcached instance for rate plans; GetMulti at request start, Set after cache-miss fill.\n  - answers: calls; evidence: services/rate/server.go:111,175; host: vps2:11211 (10.97.0.232); protocol: memcached text protocol (gomemcache); target_service: memcached (x4); timeout: MEMC_TIMEOUT env, default 2s (tune/setting.go:55-62)\n- **rate-db mongod (vps3:27019)** `hotel-rate:api:mongo` [cmd/rate/db.go:132]: MongoDB rate-db on vps3:27019; the service's source of truth.\n  - answers: calls; evidence: cmd/rate/db.go:122,132; services/rate/server.go:146; host: vps3:27019 (10.97.0.164); protocol: mongo wire protocol; target_service: mongodb (x8); uses: startup seed (SeedOnce, only when empty) + full-collection Find on every memcached miss; authSource=admin, password masked\n\n### log_source\n- **journal (hotel@rate)** `hotel-rate:log:journal` [obs/metrics.go:88]: All service logs: zerolog stdout captured by journald under unit hotel@rate.\n  - answers: logs; command: journalctl -u hotel@rate; custom: custom (zerolog ConsoleWriter set up in obs.Init, obs/metrics.go:88-89); format: zerolog console format on stdout: RFC3339 timestamp, caller, svc=rate field, NoColor; level: global level from LOG_LEVEL env (default info via tune/setting.go:34…\n\n### setting\n- **TLS / METRICS_PORT env vars** `hotel-rate:setting:tls-metrics-env` [tls/options.go:56]: Optional TLS on the gRPC listener and the Prometheus metrics port.\n  - answers: settings; evidence: tls/options.go:56-78,120-123; obs/metrics.go:92-95; env: TLS (absent/invalid -> TLS disabled; true/1 or cipher suite name -> enable, needs x509/*.pem in cwd), METRICS_PORT (metrics listener; unset = no listener); note: rate.env unreadable in this run (refused as secret f…\n- **tune env vars (LOG_LEVEL, GC, MEMC_TIMEOUT)** `hotel-rate:setting:tune-env` [tune/setting.go:22]: Env-driven tuning: global zerolog level, GC percent, memcached client timeout.\n  - answers: settings; evidence: tune/setting.go:22-53,55-62; env: LOG_LEVEL (default info; ERROR if unset), GC (default 100), MEMC_TIMEOUT (default 2s)\n\n### table\n- **rate-db.inventory** `hotel-rate:table:rate-db.inventory` [cmd/rate/db.go:132]: Mongo collection of rate plans (test data seeded at startup); source of truth for GetRates.\n  - answers: stores; columns: [\"hotelId\", \"code\", \"inDate\", \"outDate\", \"roomType{bookableRate,code,roomDescription,totalRate,totalRateInclusive}\"]; evidence: services/rate/server.go:146-153 (read); cmd/rate/db.go:132-133 (write: SeedOnce); functions: seed: obs.SeedOnce in cmd/rate/db.go:133 (startup, on…\n\n## Dependencies\n### framework\n- **google.golang.org/grpc** `hotel-rate:dep:grpc` [go.mod:19]: gRPC server framework (also keepalive package).\n  - answers: depends; declared_version: v1.56.3; evidence: go.mod:19; running_version: unverified (built from this go.mod)\n\n### library\n- **github.com/bradfitz/gomemcache** `hotel-rate:dep:gomemcache` [go.mod:6]: Memcache client; talks to vps2:11211 via text protocol (timeout from MEMC_TIMEOUT, default 2s).\n  - answers: depends; declared_version: v0.0.0-20230905024940-24af94b03874; evidence: go.mod:6; running_version: unverified (built from this go.mod)\n- **github.com/hashicorp/consul/api** `hotel-rate:dep:consul-api` [go.mod:10]: Consul agent client for service registration (used by registry package).\n  - answers: depends; declared_version: v1.26.1; evidence: go.mod:10; running_version: unverified (built from this go.mod)\n- **github.com/prometheus/client_golang** `hotel-rate:dep:prometheus-client` [go.mod:14]: Prometheus client; /metrics listener on METRICS_PORT (9084 in deployment).\n  - answers: depends; declared_version: v1.17.0; evidence: go.mod:14; obs/metrics.go; running_version: unverified (built from this go.mod)\n- **github.com/rs/zerolog** `hotel-rate:dep:zerolog` [go.mod:15]: Structured logging to stdout (console writer), level from LOG_LEVEL env.\n  - answers: depends; declared_version: v1.31.0; evidence: go.mod:15; obs.Init obs/metrics.go:89; running_version: unverified (built from this go.mod)\n- **github.com/uber/jaeger-client-go** `hotel-rate:dep:jaeger-client` [go.mod:16]: Jaeger tracer; spans reported to mon:6831/udp (grpc-opentracing interceptor wraps all handlers).\n  - answers: depends; declared_version: v2.30.0+incompatible; evidence: go.mod:16; tracing.Init called in cmd/rate/main.go:55; running_version: unverified (built from this go.mod)\n- **go.mongodb.org/mongo-driver** `hotel-rate:dep:mongo-driver` [go.mod:17]: MongoDB driver; talks to vps3:27019 (rate-db) via wire protocol.\n  - answers: depends; declared_version: v1.12.2; evidence: go.mod:17; running_version: unverified (built from this go.mod)\n",
+ "nodes": [
+  {
+   "id": "hotel-rate:comp:registry",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client (consul)",
+   "summary": "Consul agent client: Register srv-rate (id=uuid, gRPC health check every 5s) and Deregister on shutdown.",
+   "details": {
+    "answers": "passes",
+    "class": "registry.Client",
+    "evidence": "registry/registry.go:77-103"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 26,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:comp:interceptor",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs.ServerInterceptor",
+   "summary": "Shared unary interceptor: in-flight gauge, panic recovery, request/duration metrics, error logging on non-OK status.",
+   "details": {
+    "answers": "passes",
+    "evidence": "obs/interceptors.go:40-61",
+    "covers": "all gRPC entry points"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:comp:RateServer",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "component",
+   "kind": "service_class",
+   "name": "rate.Server",
+   "summary": "The gRPC server struct: consul registration, listen, GetRates cache-aside logic.",
+   "details": {
+    "class": "rate.Server",
+    "evidence": "services/rate/server.go:31-89",
+    "flows": "Run(): registers srv-rate in consul with gRPC check (5s interval, deregister after 30m critical); keepalive timeout 120s; TLS only if TLS env set; GetRates(): memcached GetMulti on keys rate:<hotelId>; per-miss goroutine does FULL collection scan of rate-db.inventory (no filter), appends all rows, json-lines value Set back to memcached in a fire-and-forget goroutine with no error check (server.go:175); result sorted desc by RoomType.TotalRate"
+   },
+   "source_file": "services/rate/server.go",
+   "source_line": 31,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:grpc",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC server framework (also keepalive package).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.56.3",
+    "evidence": "go.mod:19",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:gomemcache",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/bradfitz/gomemcache",
+   "summary": "Memcache client; talks to vps2:11211 via text protocol (timeout from MEMC_TIMEOUT, default 2s).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v0.0.0-20230905024940-24af94b03874",
+    "evidence": "go.mod:6",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 6,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:consul-api",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hashicorp/consul/api",
+   "summary": "Consul agent client for service registration (used by registry package).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.26.1",
+    "evidence": "go.mod:10",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:prometheus-client",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/prometheus/client_golang",
+   "summary": "Prometheus client; /metrics listener on METRICS_PORT (9084 in deployment).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.17.0",
+    "evidence": "go.mod:14; obs/metrics.go",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:zerolog",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "Structured logging to stdout (console writer), level from LOG_LEVEL env.",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.31.0",
+    "evidence": "go.mod:15; obs.Init obs/metrics.go:89",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:jaeger-client",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/uber/jaeger-client-go",
+   "summary": "Jaeger tracer; spans reported to mon:6831/udp (grpc-opentracing interceptor wraps all handlers).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v2.30.0+incompatible",
+    "evidence": "go.mod:16; tracing.Init called in cmd/rate/main.go:55",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver; talks to vps3:27019 (rate-db) via wire protocol.",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.12.2",
+    "evidence": "go.mod:17",
+    "running_version": "unverified (built from this go.mod)"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:route:Rate/GetRates",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Rate/GetRates",
+   "summary": "Only business route: returns rate plans for a list of hotel ids (inDate/outDate accepted in Request but never used by the handler).",
+   "details": {
+    "answers": "starts",
+    "evidence": "services/rate/proto/rate.proto; services/rate/server.go:92; search calls it: services/search/server.go:148",
+    "handler": "(*Server).GetRates in services/rate/server.go:92",
+    "method": "gRPC unary",
+    "path": "/rate.Rate/GetRates"
+   },
+   "source_file": "services/rate/server.go",
+   "source_line": 92,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:route:health",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "gRPC health",
+   "summary": "Standard gRPC health service registered by shared obs.ServeGRPC; used by consul's gRPC service check.",
+   "details": {
+    "answers": "starts",
+    "evidence": "obs/lifecycle.go:19-22; consul registration check uses GRPC type (registry/registry.go:90-94)",
+    "handler": "grpc health service (google.golang.org/grpc/health)"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 21,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:cache:rate",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "cache",
+   "name": "memcached rate cache",
+   "summary": "Memcached cache-aside store for rate plans per hotel.",
+   "details": {
+    "answers": "stores",
+    "evidence": "services/rate/server.go:111 (GetMulti), :175 (Set); cacheKey/cacheKeyPrefix/cacheTTL at :204-209",
+    "key_pattern": "rate:<hotelId>",
+    "note": "value = json-per-line RatePlan for that hotel; TTL 45 days so price changes in rate-db appear without a flush; Set is fire-and-forget goroutine, errors ignored",
+    "server": "vps2:11211 (memcached@rate, 128 MB, from RateMemcAddress in /etc/hotel/config.json)"
+   },
+   "source_file": "services/rate/server.go",
+   "source_line": 205,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:cfg:config.json",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "/etc/hotel/config.json (rate keys)",
+   "summary": "Main config file (path from $HOTEL_CONFIG or config.json) providing port, mongo URI and memcached address.",
+   "details": {
+    "answers": "settings",
+    "evidence": "cmd/rate/main.go:24,37,42,45-46; live keys verified on vps2 (sudo grep): RatePort=8084, RateMemcAddress=vps2:11211, RateMongoAddress=rate:<masked>@vps3:27019/?authSource=admin",
+    "keys_used": [
+     "RatePort (listen port)",
+     "RateIP (register address)",
+     "RateMongoAddress (mongo URI, password masked)",
+     "RateMemcAddress (memcached address)",
+     "jaegerAddress (flag -jaegeraddr default)",
+     "consulAddress (flag -consuladdr default)"
+    ],
+    "note": "whole file is a flat map[string]string; only these keys are read by rate"
+   },
+   "source_file": "cmd/rate/main.go",
+   "source_line": 24,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:51+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:api:consul",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent (vps1:8500)",
+   "summary": "Consul registration endpoint for service discovery.",
+   "details": {
+    "answers": "calls",
+    "evidence": "cmd/rate/main.go:62; registry/registry.go:77-103",
+    "host": "vps1:8500 (10.97.0.126)",
+    "protocol": "HTTP (consul agent API)",
+    "target_service": "consul",
+    "uses": "register srv-rate at start, deregister on stop; address from consulAddress in /etc/hotel/config.json (or -consuladdr flag)"
+   },
+   "source_file": "cmd/rate/main.go",
+   "source_line": 62,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:43:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:api:jaeger",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent (mon:6831/udp)",
+   "summary": "Jaeger span reporting endpoint.",
+   "details": {
+    "answers": "calls",
+    "evidence": "cmd/rate/main.go:55; spans at services/rate/server.go:104,142",
+    "host": "mon:6831/udp (10.97.0.215)",
+    "protocol": "UDP (jaeger thrift reporter)",
+    "target_service": "jaeger",
+    "uses": "span reporting (memcached_get_multi_rate, mongo_rate spans; otgrpc interceptor on all handlers); address from jaegerAddress (or -jaegeraddr flag)"
+   },
+   "source_file": "cmd/rate/main.go",
+   "source_line": 55,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:43:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:api:memcached",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "memcached rate cache (vps2:11211)",
+   "summary": "Memcached instance for rate plans; GetMulti at request start, Set after cache-miss fill.",
+   "details": {
+    "answers": "calls",
+    "evidence": "services/rate/server.go:111,175",
+    "host": "vps2:11211 (10.97.0.232)",
+    "protocol": "memcached text protocol (gomemcache)",
+    "target_service": "memcached (x4)",
+    "timeout": "MEMC_TIMEOUT env, default 2s (tune/setting.go:55-62)"
+   },
+   "source_file": "services/rate/server.go",
+   "source_line": 111,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:43:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:api:mongo",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "rate-db mongod (vps3:27019)",
+   "summary": "MongoDB rate-db on vps3:27019; the service's source of truth.",
+   "details": {
+    "answers": "calls",
+    "evidence": "cmd/rate/db.go:122,132; services/rate/server.go:146",
+    "host": "vps3:27019 (10.97.0.164)",
+    "protocol": "mongo wire protocol",
+    "target_service": "mongodb (x8)",
+    "uses": "startup seed (SeedOnce, only when empty) + full-collection Find on every memcached miss; authSource=admin, password masked"
+   },
+   "source_file": "cmd/rate/db.go",
+   "source_line": 132,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:43:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:log:journal",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journal (hotel@rate)",
+   "summary": "All service logs: zerolog stdout captured by journald under unit hotel@rate.",
+   "details": {
+    "answers": "logs",
+    "command": "journalctl -u hotel@rate",
+    "custom": "custom (zerolog ConsoleWriter set up in obs.Init, obs/metrics.go:88-89)",
+    "format": "zerolog console format on stdout: RFC3339 timestamp, caller, svc=rate field, NoColor",
+    "level": "global level from LOG_LEVEL env (default info via tune/setting.go:34-49); live value unverified (rate.env unreadable)",
+    "note": "systemd journal captures stdout; includes request-failure lines from obs.ServerInterceptor and trace-level memc hit/miss lines when LOG_LEVEL=trace"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:42:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:setting:tls-metrics-env",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "setting",
+   "name": "TLS / METRICS_PORT env vars",
+   "summary": "Optional TLS on the gRPC listener and the Prometheus metrics port.",
+   "details": {
+    "answers": "settings",
+    "evidence": "tls/options.go:56-78,120-123; obs/metrics.go:92-95",
+    "env": "TLS (absent/invalid -> TLS disabled; true/1 or cipher suite name -> enable, needs x509/*.pem in cwd), METRICS_PORT (metrics listener; unset = no listener)",
+    "note": "rate.env unreadable in this run (refused as secret file), so live values unverified; running port 9084 observed via L1 proc:hotel-rate metrics_port"
+   },
+   "source_file": "tls/options.go",
+   "source_line": 56,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:51+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:setting:tune-env",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "setting",
+   "name": "tune env vars (LOG_LEVEL, GC, MEMC_TIMEOUT)",
+   "summary": "Env-driven tuning: global zerolog level, GC percent, memcached client timeout.",
+   "details": {
+    "answers": "settings",
+    "evidence": "tune/setting.go:22-53,55-62",
+    "env": "LOG_LEVEL (default info; ERROR if unset), GC (default 100), MEMC_TIMEOUT (default 2s)"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 22,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:51+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-rate:table:rate-db.inventory",
+   "level": 2,
+   "service": "hotel rate",
+   "type": "resource",
+   "kind": "table",
+   "name": "rate-db.inventory",
+   "summary": "Mongo collection of rate plans (test data seeded at startup); source of truth for GetRates.",
+   "details": {
+    "answers": "stores",
+    "columns": [
+     "hotelId",
+     "code",
+     "inDate",
+     "outDate",
+     "roomType{bookableRate,code,roomDescription,totalRate,totalRateInclusive}"
+    ],
+    "evidence": "services/rate/server.go:146-153 (read); cmd/rate/db.go:132-133 (write: SeedOnce)",
+    "functions": "seed: obs.SeedOnce in cmd/rate/db.go:133 (startup, only when collection empty, ~28 docs + index); read: (*Server).GetRates in services/rate/server.go:147",
+    "indexes": [
+     "hotelId asc (created by SeedOnce)"
+    ],
+    "instance": "vps3 mongod@rate :27019 (user rate, authSource=admin)",
+    "note": "only collection the service uses; no other rate-db touch points in repo (grep rate-db)"
+   },
+   "source_file": "cmd/rate/db.go",
+   "source_line": 132,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:41:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 238,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:38+00:00"
+  },
+  {
+   "id": 237,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:gomemcache",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:37+00:00"
+  },
+  {
+   "id": 235,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:37+00:00"
+  },
+  {
+   "id": 239,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:38+00:00"
+  },
+  {
+   "id": 236,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:37+00:00"
+  },
+  {
+   "id": 241,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:prometheus-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:38+00:00"
+  },
+  {
+   "id": 240,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:38+00:00"
+  },
+  {
+   "id": 225,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:route:Rate/GetRates",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:41:56+00:00"
+  },
+  {
+   "id": 226,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:route:health",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:41:56+00:00"
+  },
+  {
+   "id": 232,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:cache:rate",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:34+00:00"
+  },
+  {
+   "id": 233,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:cfg:config.json",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:35+00:00"
+  },
+  {
+   "id": 231,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:table:rate-db.inventory",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:34+00:00"
+  },
+  {
+   "id": 220,
+   "src": "hotel-rate:route:Rate/GetRates",
+   "dst": "hotel-rate:comp:RateServer",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:41:51+00:00"
+  },
+  {
+   "id": 221,
+   "src": "hotel-rate:route:Rate/GetRates",
+   "dst": "hotel-rate:comp:interceptor",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:41:51+00:00"
+  },
+  {
+   "id": 245,
+   "src": "hotel-rate:comp:RateServer",
+   "dst": "hotel-rate:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "publish"
+   },
+   "updated_at": "2026-12-03T10:43:04+00:00"
+  },
+  {
+   "id": 242,
+   "src": "hotel-rate:comp:RateServer",
+   "dst": "hotel-rate:api:mongo",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T10:43:04+00:00"
+  },
+  {
+   "id": 224,
+   "src": "hotel-rate:comp:RateServer",
+   "dst": "hotel-rate:table:rate-db.inventory",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "note": "startup seed via obs.SeedOnce, only when collection empty"
+   },
+   "updated_at": "2026-12-03T10:41:51+00:00"
+  },
+  {
+   "id": 244,
+   "src": "hotel-rate:comp:registry",
+   "dst": "hotel-rate:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T10:43:04+00:00"
+  },
+  {
+   "id": 243,
+   "src": "hotel-rate:route:Rate/GetRates",
+   "dst": "hotel-rate:api:memcached",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T10:43:04+00:00"
+  },
+  {
+   "id": 223,
+   "src": "hotel-rate:route:Rate/GetRates",
+   "dst": "hotel-rate:cache:rate",
+   "type": "uses",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T10:41:51+00:00"
+  },
+  {
+   "id": 222,
+   "src": "hotel-rate:route:Rate/GetRates",
+   "dst": "hotel-rate:table:rate-db.inventory",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T10:41:51+00:00"
+  },
+  {
+   "id": 234,
+   "src": "svc:hotel-rate",
+   "dst": "hotel-rate:log:journal",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T10:42:35+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "7 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

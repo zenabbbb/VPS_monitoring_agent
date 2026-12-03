@@ -1,0 +1,692 @@
+{
+ "markdown": "# Service hotel search (Level 2)\n\ngRPC aggregator: Search/Nearby = geo.Nearby (hotel ids near lat/lon) then rate.GetRates for those ids; returns hotelIds. No storage of its own.\n\n- code_folder: cmd/search, services/search; config: /etc/hotel/config.json (repo config.json is the docker default; live file root-only, keys SearchPort/SearchIP/KnativeDomainName/consulAddress/jaegerAddress verified in code cmd/search/main.go); entry_point: no (gRPC only); grpc_port: 8082; language: …\n\n## Entry points\n### backend_route\n- **Search/Nearby** `hotel-search:route:Search/Nearby` [services/search/server.go:128]: The only business route: find hotels near lat/lon with valid rates for in/out dates\n  - handler: SearchServer.Nearby in services/search/server.go:128; request: NearbyRequest{lat, lon, inDate, outDate} (search.proto); response: SearchResult{hotelIds []string}\n  - passes through: SearchServer, obs (shared)\n  - uses: hotel geo gRPC (vps2:8083) (call), hotel rate gRPC (vps2:8084) (call)\n- **health** `hotel-search:route:health` [obs/lifecycle.go:19]: gRPC health service registered on port 8082 by shared obs.ServeGRPC; used by Consul's check.\n  - handler: grpc_health_v1 (obs.ServeGRPC, obs/lifecycle.go:19); used_by: consul gRPC health check every 5s\n\n## Components\n### client\n- **geo client** `hotel-search:comp:geo-client` [services/search/server.go:95]: gRPC client to hotel geo: resolves nearby hotel ids by lat/lon.\n  - client: geo.GeoClient via consul:// srv-geo; init: initGeoClient(services/search/server.go:95); lazy dial through dialer.Dial with otgrpc + round_robin balancer (WithBalancer when KnativeDns empty); method: Nearby(lat, lon) -> HotelIds\n- **rate client** `hotel-search:comp:rate-client` [services/search/server.go:104]: gRPC client to hotel rate: gets rate plans for a set of hotels and dates.\n  - client: rate.RateClient via consul:// srv-rate; init: initRateClient(services/search/server.go:104); method: GetRates(HotelIds, InDate, OutDate) -> RatePlans\n- **registry client** `hotel-search:comp:registry` [registry/registry.go:77]: Consul agent client: registers srv-search with gRPC health check (5s/2s), deregisters on shutdown.\n  - behavior: NewClient(addr) wraps consul.DefaultConfig; Register(name,id,ip,port): if ip empty falls back to first non-loopback IP (DSB_GRPC_NETWORK CIDR picks among several); check = GRPC ip:port interval 5s timeout 2s, DeregisterCriticalServiceAfter 30m. Deregister on SIGTERM.; class: registry.Clien…\n  - uses: consul agent (vps1:8500) (call)\n\n### middleware\n- **obs (shared)** `hotel-search:comp:obs` [obs/interceptors.go:40]: Shared package: interceptors, health, graceful shutdown, metrics.\n  - behavior: ServerInterceptor: in-flight gauge, panic recovery, per-method request count + duration histogram, error log on non-OK (method + code). Chain: otgrpc tracing first, then obs. obs also provides ServeGRPC/health, ClientInterceptor, metrics endpoint. No per-service code change.\n  - uses: jaeger agent (mon:6831/udp) (publish)\n  - writes to: journal\n\n### service_class\n- **SearchServer** `hotel-search:comp:SearchServer` [services/search/server.go:28]: gRPC server struct: consul registration, listen, geo + rate client holders, Nearby handler.\n  - class: search.Server; behavior: Run(): uuid, keepalive 120s (PermitWithoutStream), optional TLS (tls.GetServerOpt), registers srv-search in consul, inits geo + rate clients, then obs.ServeGRPC with deregister hook; graceful stop 5s on SIGTERM\n\n## Resources\n### config_file\n- **config.json** `hotel-search:setting:config` [cmd/search/main.go:24]: Main config file: port, IP, knative DNS, consul + jaeger addresses.\n  - keys_used_by_search: SearchPort (8082), SearchIP, KnativeDomainName (empty -> round_robin consul resolver; non-empty -> knative DNS), consulAddress, jaegerAddress; path: /etc/hotel/config.json (live, root-only; values unverified) / repo config.json is the docker-compose default; read_by: cmd/search/…\n\n### external_api\n- **consul agent (vps1:8500)** `hotel-search:api:consul` [cmd/search/main.go:54]: Consul registration endpoint for service discovery.\n  - answers: calls; host: vps1:8500 (10.97.0.126); protocol: HTTP (consul agent API); target_service: consul; uses: register srv-search at start (gRPC health check 5s/2s, deregister after 30m critical), deregister on SIGTERM; also consul:// resolution for geo/rate clients; address from consulAddress in …\n- **hotel geo gRPC (vps2:8083)** `hotel-search:api:geo` [services/search/server.go:135]: gRPC call to hotel geo: nearby hotel ids by lat/lon.\n  - answers: calls; host: vps2:8083 (10.97.0.232), consul service srv-geo; protocol: gRPC; target_service: hotel geo; timeout: no explicit deadline in search; grpc keepalive 120s; default sample ratio 0.01 tracing; uses: Nearby(lat, lon) -> HotelIds, first call in Search/Nearby; evidence: services/searc…\n- **hotel rate gRPC (vps2:8084)** `hotel-search:api:rate` [services/search/server.go:148]: gRPC call to hotel rate: rate plans for hotels + dates.\n  - answers: calls; host: vps2:8084 (10.97.0.232), consul service srv-rate; protocol: gRPC; target_service: hotel rate; timeout: no explicit deadline in search; grpc keepalive 120s; uses: GetRates(HotelIds, InDate, OutDate) -> RatePlans, second call in Search/Nearby; evidence: services/search/server.go:…\n- **jaeger agent (mon:6831/udp)** `hotel-search:api:jaeger` [tracing/tracer.go:18]: Jaeger agent reporter for distributed tracing.\n  - answers: calls; host: mon:6831/udp (10.97.0.215); protocol: UDP (thrift, jaeger agent reporter); target_service: jaeger; uses: spans for server + client interceptors; probabilistic sampler default 0.01 (JAEGER_SAMPLE_RATIO), buffer flush 1s; address from jaegerAddress in /etc/hotel/config.json (live…\n\n### log_source\n- **journal** `hotel-search:log:journal` [obs/metrics.go:88]: journald log via zerolog to stdout; default info level.\n  - format: zerolog ConsoleWriter to stdout (RFC3339, no color), captured by journald; level: default info (LOG_LEVEL unset); trace shows per-hotel detail in Nearby; error logs request failures via obs.ServerInterceptor (method + code); path: journalctl -u hotel@search; what: startup, config read, consu…\n\n### setting\n- **search.env** `hotel-search:setting:env` [tune/setting.go:32]: Per-service env file: LOG_LEVEL, GC, METRICS_PORT, TLS, JAEGER_SAMPLE_RATIO.\n  - env_file: /etc/hotel/search.env (EnvironmentFile=/etc/hotel/%i.env; file not read - secret-like, values unverified); keys: LOG_LEVEL (tune: default info when unset; trace enables the log.Trace lines in Nearby), GC (debug.SetGCPercent, default 100), METRICS_PORT (obs, 9082; no metrics listener when u…\n\n## Dependencies\n### framework\n- **grpc** `hotel-search:dep:grpc` [go.mod:19]: gRPC framework (server, keepalive, health, dialer).\n  - declared: v1.56.3; running: built from this repo (unverified exact)\n\n### library\n- **consul-api** `hotel-search:dep:consul-api` [go.mod:10]: Consul API client (register/deregister + lookup).\n  - declared: api v1.26.1 (replace hashicorp/consul v1.15.7); running: built from this repo (unverified exact)\n- **grpc-consul-resolver** `hotel-search:dep:consul-resolver` [go.mod:11]: gRPC consul:// resolver for geo/rate client discovery.\n  - declared: v1.5.3; running: built from this repo (unverified exact)\n- **opentracing/jaeger** `hotel-search:dep:tracing` [go.mod:13]: OpenTracing + Jaeger client (client/server span interceptors).\n  - declared: opentracing-go v1.2.0, uber/jaeger-client-go v2.30.0, grpc-opentracing v0.0.0-20180507; running: built from this repo (unverified exact)\n- **prometheus client** `hotel-search:dep:prometheus` [go.mod:14]: Prometheus client (metrics on :9082/metrics).\n  - declared: v1.17.0; running: built from this repo (unverified exact)\n- **zerolog** `hotel-search:dep:zerolog` [go.mod:15]: Structured logging.\n  - declared: v1.31.0; running: built from this repo (unverified exact)\n",
+ "nodes": [
+  {
+   "id": "hotel-search:comp:geo-client",
+   "level": 2,
+   "service": "hotel search",
+   "type": "component",
+   "kind": "client",
+   "name": "geo client",
+   "summary": "gRPC client to hotel geo: resolves nearby hotel ids by lat/lon.",
+   "details": {
+    "client": "geo.GeoClient via consul:// srv-geo",
+    "init": "initGeoClient(services/search/server.go:95); lazy dial through dialer.Dial with otgrpc + round_robin balancer (WithBalancer when KnativeDns empty)",
+    "method": "Nearby(lat, lon) -> HotelIds"
+   },
+   "source_file": "services/search/server.go",
+   "source_line": 95,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:00+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:comp:rate-client",
+   "level": 2,
+   "service": "hotel search",
+   "type": "component",
+   "kind": "client",
+   "name": "rate client",
+   "summary": "gRPC client to hotel rate: gets rate plans for a set of hotels and dates.",
+   "details": {
+    "client": "rate.RateClient via consul:// srv-rate",
+    "init": "initRateClient(services/search/server.go:104)",
+    "method": "GetRates(HotelIds, InDate, OutDate) -> RatePlans"
+   },
+   "source_file": "services/search/server.go",
+   "source_line": 104,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:00+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:comp:registry",
+   "level": 2,
+   "service": "hotel search",
+   "type": "component",
+   "kind": "client",
+   "name": "registry client",
+   "summary": "Consul agent client: registers srv-search with gRPC health check (5s/2s), deregisters on shutdown.",
+   "details": {
+    "behavior": "NewClient(addr) wraps consul.DefaultConfig; Register(name,id,ip,port): if ip empty falls back to first non-loopback IP (DSB_GRPC_NETWORK CIDR picks among several); check = GRPC ip:port interval 5s timeout 2s, DeregisterCriticalServiceAfter 30m. Deregister on SIGTERM.",
+    "class": "registry.Client"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 77,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:13+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:comp:obs",
+   "level": 2,
+   "service": "hotel search",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs (shared)",
+   "summary": "Shared package: interceptors, health, graceful shutdown, metrics.",
+   "details": {
+    "behavior": "ServerInterceptor: in-flight gauge, panic recovery, per-method request count + duration histogram, error log on non-OK (method + code). Chain: otgrpc tracing first, then obs. obs also provides ServeGRPC/health, ClientInterceptor, metrics endpoint. No per-service code change."
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:06:55+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:comp:SearchServer",
+   "level": 2,
+   "service": "hotel search",
+   "type": "component",
+   "kind": "service_class",
+   "name": "SearchServer",
+   "summary": "gRPC server struct: consul registration, listen, geo + rate client holders, Nearby handler.",
+   "details": {
+    "class": "search.Server",
+    "behavior": "Run(): uuid, keepalive 120s (PermitWithoutStream), optional TLS (tls.GetServerOpt), registers srv-search in consul, inits geo + rate clients, then obs.ServeGRPC with deregister hook; graceful stop 5s on SIGTERM"
+   },
+   "source_file": "services/search/server.go",
+   "source_line": 28,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:06:55+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:dep:grpc",
+   "level": 2,
+   "service": "hotel search",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "grpc",
+   "summary": "gRPC framework (server, keepalive, health, dialer).",
+   "details": {
+    "declared": "v1.56.3",
+    "running": "built from this repo (unverified exact)"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:53+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:dep:consul-api",
+   "level": 2,
+   "service": "hotel search",
+   "type": "dependency",
+   "kind": "library",
+   "name": "consul-api",
+   "summary": "Consul API client (register/deregister + lookup).",
+   "details": {
+    "declared": "api v1.26.1 (replace hashicorp/consul v1.15.7)",
+    "running": "built from this repo (unverified exact)"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:53+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:dep:consul-resolver",
+   "level": 2,
+   "service": "hotel search",
+   "type": "dependency",
+   "kind": "library",
+   "name": "grpc-consul-resolver",
+   "summary": "gRPC consul:// resolver for geo/rate client discovery.",
+   "details": {
+    "declared": "v1.5.3",
+    "running": "built from this repo (unverified exact)"
+   },
+   "source_file": "go.mod",
+   "source_line": 11,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:53+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:dep:tracing",
+   "level": 2,
+   "service": "hotel search",
+   "type": "dependency",
+   "kind": "library",
+   "name": "opentracing/jaeger",
+   "summary": "OpenTracing + Jaeger client (client/server span interceptors).",
+   "details": {
+    "declared": "opentracing-go v1.2.0, uber/jaeger-client-go v2.30.0, grpc-opentracing v0.0.0-20180507",
+    "running": "built from this repo (unverified exact)"
+   },
+   "source_file": "go.mod",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:53+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:dep:prometheus",
+   "level": 2,
+   "service": "hotel search",
+   "type": "dependency",
+   "kind": "library",
+   "name": "prometheus client",
+   "summary": "Prometheus client (metrics on :9082/metrics).",
+   "details": {
+    "declared": "v1.17.0",
+    "running": "built from this repo (unverified exact)"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:53+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:dep:zerolog",
+   "level": 2,
+   "service": "hotel search",
+   "type": "dependency",
+   "kind": "library",
+   "name": "zerolog",
+   "summary": "Structured logging.",
+   "details": {
+    "declared": "v1.31.0",
+    "running": "built from this repo (unverified exact)"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:53+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:route:Search/Nearby",
+   "level": 2,
+   "service": "hotel search",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Search/Nearby",
+   "summary": "The only business route: find hotels near lat/lon with valid rates for in/out dates",
+   "details": {
+    "handler": "SearchServer.Nearby in services/search/server.go:128",
+    "request": "NearbyRequest{lat, lon, inDate, outDate} (search.proto)",
+    "response": "SearchResult{hotelIds []string}"
+   },
+   "source_file": "services/search/server.go",
+   "source_line": 128,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:06:46+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:route:health",
+   "level": 2,
+   "service": "hotel search",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "health",
+   "summary": "gRPC health service registered on port 8082 by shared obs.ServeGRPC; used by Consul's check.",
+   "details": {
+    "handler": "grpc_health_v1 (obs.ServeGRPC, obs/lifecycle.go:19)",
+    "used_by": "consul gRPC health check every 5s"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:06:55+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:setting:config",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "config.json",
+   "summary": "Main config file: port, IP, knative DNS, consul + jaeger addresses.",
+   "details": {
+    "keys_used_by_search": "SearchPort (8082), SearchIP, KnativeDomainName (empty -> round_robin consul resolver; non-empty -> knative DNS), consulAddress, jaegerAddress",
+    "path": "/etc/hotel/config.json (live, root-only; values unverified) / repo config.json is the docker-compose default",
+    "read_by": "cmd/search/main.go via obs.ConfigPath()"
+   },
+   "source_file": "cmd/search/main.go",
+   "source_line": 24,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:52+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:api:consul",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent (vps1:8500)",
+   "summary": "Consul registration endpoint for service discovery.",
+   "details": {
+    "answers": "calls",
+    "host": "vps1:8500 (10.97.0.126)",
+    "protocol": "HTTP (consul agent API)",
+    "target_service": "consul",
+    "uses": "register srv-search at start (gRPC health check 5s/2s, deregister after 30m critical), deregister on SIGTERM; also consul:// resolution for geo/rate clients; address from consulAddress in /etc/hotel/config.json (live value unverified, repo default consul:8500)",
+    "evidence": "cmd/search/main.go:54; registry/registry.go:77-104; services/search/server.go:81"
+   },
+   "source_file": "cmd/search/main.go",
+   "source_line": 54,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:09:10+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:api:geo",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "hotel geo gRPC (vps2:8083)",
+   "summary": "gRPC call to hotel geo: nearby hotel ids by lat/lon.",
+   "details": {
+    "answers": "calls",
+    "host": "vps2:8083 (10.97.0.232), consul service srv-geo",
+    "protocol": "gRPC",
+    "target_service": "hotel geo",
+    "timeout": "no explicit deadline in search; grpc keepalive 120s; default sample ratio 0.01 tracing",
+    "uses": "Nearby(lat, lon) -> HotelIds, first call in Search/Nearby",
+    "evidence": "services/search/server.go:95,135"
+   },
+   "source_file": "services/search/server.go",
+   "source_line": 135,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:09:10+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:api:rate",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "hotel rate gRPC (vps2:8084)",
+   "summary": "gRPC call to hotel rate: rate plans for hotels + dates.",
+   "details": {
+    "answers": "calls",
+    "host": "vps2:8084 (10.97.0.232), consul service srv-rate",
+    "protocol": "gRPC",
+    "target_service": "hotel rate",
+    "timeout": "no explicit deadline in search; grpc keepalive 120s",
+    "uses": "GetRates(HotelIds, InDate, OutDate) -> RatePlans, second call in Search/Nearby",
+    "evidence": "services/search/server.go:104,148"
+   },
+   "source_file": "services/search/server.go",
+   "source_line": 148,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:09:10+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:api:jaeger",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent (mon:6831/udp)",
+   "summary": "Jaeger agent reporter for distributed tracing.",
+   "details": {
+    "answers": "calls",
+    "host": "mon:6831/udp (10.97.0.215)",
+    "protocol": "UDP (thrift, jaeger agent reporter)",
+    "target_service": "jaeger",
+    "uses": "spans for server + client interceptors; probabilistic sampler default 0.01 (JAEGER_SAMPLE_RATIO), buffer flush 1s; address from jaegerAddress in /etc/hotel/config.json (live value unverified, repo default jaeger:6831)",
+    "evidence": "cmd/search/main.go:47; tracing/tracer.go:18-47"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 18,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:09:10+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:log:journal",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journal",
+   "summary": "journald log via zerolog to stdout; default info level.",
+   "details": {
+    "format": "zerolog ConsoleWriter to stdout (RFC3339, no color), captured by journald",
+    "level": "default info (LOG_LEVEL unset); trace shows per-hotel detail in Nearby; error logs request failures via obs.ServerInterceptor (method + code)",
+    "path": "journalctl -u hotel@search",
+    "what": "startup, config read, consul registration, gRPC request failures, graceful stop"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:52+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-search:setting:env",
+   "level": 2,
+   "service": "hotel search",
+   "type": "resource",
+   "kind": "setting",
+   "name": "search.env",
+   "summary": "Per-service env file: LOG_LEVEL, GC, METRICS_PORT, TLS, JAEGER_SAMPLE_RATIO.",
+   "details": {
+    "env_file": "/etc/hotel/search.env (EnvironmentFile=/etc/hotel/%i.env; file not read - secret-like, values unverified)",
+    "keys": "LOG_LEVEL (tune: default info when unset; trace enables the log.Trace lines in Nearby), GC (debug.SetGCPercent, default 100), METRICS_PORT (obs, 9082; no metrics listener when unset), TLS (tls package, optional server/dial TLS), JAEGER_SAMPLE_RATIO (tracing, default 0.01)",
+    "note": "MEMC_TIMEOUT/Report* not used - search has no memcache or mongo"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 32,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:07:52+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 335,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:comp:SearchServer",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 338,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:comp:geo-client",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 336,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:comp:obs",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 339,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:comp:rate-client",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 337,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 345,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:18+00:00"
+  },
+  {
+   "id": 346,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:dep:consul-resolver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:18+00:00"
+  },
+  {
+   "id": 344,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:18+00:00"
+  },
+  {
+   "id": 349,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:dep:prometheus",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:18+00:00"
+  },
+  {
+   "id": 347,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:dep:tracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:18+00:00"
+  },
+  {
+   "id": 348,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:18+00:00"
+  },
+  {
+   "id": 333,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:route:Search/Nearby",
+   "type": "exposes",
+   "details": {
+    "port": 8082
+   },
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 334,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:route:health",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 350,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:setting:config",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:23+00:00"
+  },
+  {
+   "id": 351,
+   "src": "svc:hotel-search",
+   "dst": "hotel-search:setting:env",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:08:23+00:00"
+  },
+  {
+   "id": 340,
+   "src": "hotel-search:route:Search/Nearby",
+   "dst": "hotel-search:comp:SearchServer",
+   "type": "passes_through",
+   "details": {
+    "order": 1
+   },
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 341,
+   "src": "hotel-search:route:Search/Nearby",
+   "dst": "hotel-search:comp:obs",
+   "type": "passes_through",
+   "details": {
+    "order": 0,
+    "note": "otgrpc span first, then obs.ServerInterceptor (metrics, panic recovery, error log)"
+   },
+   "updated_at": "2026-12-03T11:07:13+00:00"
+  },
+  {
+   "id": 354,
+   "src": "hotel-search:comp:obs",
+   "dst": "hotel-search:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "publish",
+    "note": "spans (fire-and-forget)"
+   },
+   "updated_at": "2026-12-03T11:09:11+00:00"
+  },
+  {
+   "id": 353,
+   "src": "hotel-search:comp:registry",
+   "dst": "hotel-search:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "Register/Deregister srv-search"
+   },
+   "updated_at": "2026-12-03T11:09:10+00:00"
+  },
+  {
+   "id": 355,
+   "src": "hotel-search:route:Search/Nearby",
+   "dst": "hotel-search:api:geo",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "Geo/Nearby"
+   },
+   "updated_at": "2026-12-03T11:09:11+00:00"
+  },
+  {
+   "id": 356,
+   "src": "hotel-search:route:Search/Nearby",
+   "dst": "hotel-search:api:rate",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "Rate/GetRates"
+   },
+   "updated_at": "2026-12-03T11:09:11+00:00"
+  },
+  {
+   "id": 352,
+   "src": "hotel-search:comp:obs",
+   "dst": "hotel-search:log:journal",
+   "type": "writes_to",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T11:08:23+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "5 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "none",
+   "why": "grep of services/search for mongo|memcache|memc|file|write|os.Create: no matches; imports in cmd/search/main.go and services/search/server.go contain no mongo/memcached client; no model files in services/search (only proto/). The service is a stateless aggregator over geo + rate."
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "6 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}
