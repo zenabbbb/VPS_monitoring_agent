@@ -72,7 +72,7 @@ Step 9 - Nothing conclusive
 <examples>
 Example 1 - exception from a code path.
 "/checkout returns 500 since 11:20." read_log patterns: 412 times "KeyError: 'currency'" from 11:19, raised at
-checkout/pricing.py:57. git_log: a snapshot at 11:15 added the 'currency' lookup. Process up, memory flat.
+checkout/pricing.py:57, which looks up 'currency'; the app's files are dated 11:15. Process up, memory flat.
 Root cause: the new lookup assumes a field that old carts lack.
 
 Example 2 - resource leak.

@@ -20,6 +20,7 @@ S, I, B, OBJ = base.S, base.I, base.B, base.OBJ
 
 @dataclass
 class InvContext(base.RunContext):
+    hide_git = True                                           # class flag (not a field): run_script hides .git
     investigation_id: int = 0
     allow_logs: bool = True                                   # read log contents (secrets still blocked)
     memory_used: dict[str, str] = field(default_factory=dict)  # "kind:id" -> label
@@ -37,12 +38,13 @@ class InvContext(base.RunContext):
         self.memory_used.setdefault(f"{kind}:{id}", label)
 
 
-SHARED = ["list_dir", "read_file", "grep", "glob", "git_log", "git_diff", "git_show", "run_script", "ssh_read",
+# No git tools here: the monitoring agent sees only the current code, not its history.
+SHARED = ["list_dir", "read_file", "grep", "glob", "run_script", "ssh_read",
           "prometheus_query", "web_fetch", "graph_upsert_node", "graph_upsert_edge", "graph_delete"]
 PLAN_STATUSES = ["pending", "in_progress", "done", "ruled_out", "skipped"]
 # tool results that get a ref (E1, E2, ...) the report's evidence must point to
-REF_TOOLS = {"ssh_read", "read_log", "promql", "prometheus_query", "read_file", "grep", "glob", "list_dir", "git_log",
-             "git_diff", "git_show", "run_script", "graph_query", "cheatsheet_search", "web_search", "web_fetch"}
+REF_TOOLS = {"ssh_read", "read_log", "promql", "prometheus_query", "read_file", "grep", "glob", "list_dir",
+             "run_script", "graph_query", "cheatsheet_search", "web_search", "web_fetch"}
 HINT_TOOLS = {"web_search", "web_fetch"}             # their refs are hints, never evidence
 
 
