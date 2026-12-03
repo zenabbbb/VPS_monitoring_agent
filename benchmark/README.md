@@ -7,6 +7,10 @@ Test system: a Go microservice hotel site (renamed and restructured from an open
 vps1 (nginx, frontend, search, Consul), vps2 (8 backend services, memcached), vps3 (8 MongoDB instances),
 mon (Prometheus, Alertmanager, Jaeger, traffic generator, vpsmon). Model: Qwen3.8 27B through OpenRouter.
 
+vpsmon version: this branch. The monitoring agent has no git tools and sees only the current code (commit
+"monitoring agent: remove git tools"), is told to read the Level 2 maps before opening code, and may use web_search
+for how a product or setting behaves. This is the exact code installed on mon for B2, B2-nomem and SBS.
+
 Six bugs were placed in the release `r2026.12.3-renamed` (d220b59). The answer keys were written before each run.
 
 | Bug | Where | What users see |
