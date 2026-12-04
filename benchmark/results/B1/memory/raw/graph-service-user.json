@@ -1,0 +1,832 @@
+{
+ "markdown": "# Service user (Level 2)\n\nGo gRPC user/auth service (port 8086): single CheckUser RPC verifying username+sha256(password) against an in-memory user map loaded from user-db.user at startup\n\n- code_folder: cmd/user, services/user; config: /etc/hotel/config.json (UserPort=8086, UserMongoAddress; live values root-only), /etc/hotel/user.env; deploy_path: /opt/hotel/current/bin/user; systemd hotel@user.service; entry_point: no (gRPC only); grants_metrics: 9086 /metrics; grpc_port: 8086; langu…\n\n## Entry points\n### backend_route\n- **CheckUser** `user:route:CheckUser` [services/user/server.go:90]: gRPC /user.User/CheckUser: verifies username+password (sha256) against in-memory user map; returns bool correct\n  - method: POST (gRPC unary); path: /user.User/CheckUser; handler: Server.CheckUser in services/user/server.go:90; request: Request{username, password}; response: Result{correct bool}; auth_path: yes (login); note: password is sha256-hashed in the handler, then compared to stored hash; never logged\n  - passes through: Server\n  - uses: user-db.user (read)\n\n## Components\n### client\n- **registry.Client** `user:comp:registry` [registry/registry.go:87]: Consul registration client (hashicorp/consul/api): Register/Deregister srv-user with gRPC check\n  - evidence: registry.go:87-95; registered at server.go:75 (name=srv-user, uuid, IpAddr, Port), deregister on Shutdown/serve close; target: consul agent :8500 (config key consulAddress; flag -consuladdr override); consul_name: srv-user; health_check: gRPC check 5s/2s\n  - uses: Consul agent API (call)\n- **tracing.Init (Jaeger)** `user:comp:tracing` [tracing/tracer.go:18]: Jaeger opentracing tracer, probabilistic sampling 1% default, reports spans to local agent\n  - evidence: tracing/tracer.go:18; host from config.json jaegerAddress (flag -jaegeraddr override); sampler: probabilistic default 0.01, env JAEGER_SAMPLE_RATIO override (clamped to 1.0); report: UDP agent (thrift compact 6831); service_name: user\n  - uses: Jaeger agent (UDP) (publish)\n\n### module\n- **initializeDatabase (seed)** `user:comp:seed` [cmd/user/db.go:19]: Startup seed: generates 501 test users (Cornell_0..Cornell_500, sha256(password)), connects Mongo, SeedOnce(user-db.user) + username index\n  - func: initializeDatabase(url) in cmd/user/db.go:19; collection: user-db.user; seed_docs: 501 (i=0..500), username=Cornell_<i>, password=sha256(<i> x10); index: username (via obs.SeedOnce indexFields=[username]); obs_seed: obs.SeedOnce inserts only when collection empty (30s ctx); CreateOne username …\n  - uses: mongodb-user (user-db) (call), user-db.user (write)\n- **loadUsers** `user:comp:loadUsers` [services/user/server.go:109]: Startup loader: reads all user-db.user docs into an in-memory map[username]hash; runs once before serving\n  - func: loadUsers(client *mongo.Client) map[string]string in services/user/server.go:109; called: from Run() when s.users==nil; collection: user-db.user; note: in-memory snapshot; changes to Mongo require a restart to take effect\n  - uses: mongodb-user (user-db) (call), user-db.user (read)\n- **obs (shared observability)** `user:comp:obs` [obs/metrics.go:86]: Shared package: zerolog, Prometheus metrics, gRPC interceptor chain, SeedOnce, MongoMonitor, lifecycle\n  - functions_used: [\"Init('user'): zerolog console to stdout + levelHook counter + /metrics on METRICS_PORT (obs/metrics.go:86)\", \"ConfigPath(): $HOTEL_CONFIG or ./config.json (obs/lifecycle.go)\", \"ServerOptions(otgrpc...): interceptor chain otgrpc tracing first then ServerInterceptor (metrics/panic->I…\n- **tune (env tuning)** `user:comp:tune` [tune/setting.go:15]: Reads LOG_LEVEL/GC env at startup; no memcache client used by this service\n  - called: main.go:19 tune.Init(); env_vars_read: [\"LOG_LEVEL (unset->ErrorLevel; 'info'->InfoLevel)\", \"GC\"]; note: user service has no memcached dependency, so tune.NewMemCClient is not invoked here (unlike profile)\n\n### service_class\n- **Server** `user:comp:Server` [services/user/server.go:27]: gRPC Server struct (pb.UnimplementedUserServer); Run() builds grpc.Server with keepalive+interceptors, registers in consul, listens on :Port\n  - class: user.Server; fields: users map[string]string, uuid, Tracer, Registry, Port, IpAddr, MongoClient; run: obs.Exit(srv.Run()); keepalive Timeout 120s PermitWithoutStream; TLS via tls.GetServerOpt if set; consul_name: srv-user\n\n## Resources\n### external_api\n- **Consul agent API** `user:ext:consul-agent` [registry/registry.go:87]: Consul registration/health-check endpoint for srv-user\n  - host: consul agent on vps1 :8500 (config key consulAddress; flag -consuladdr override); target_service: consul; usage: Register/Deregister srv-user + gRPC check every 5s\n- **Jaeger agent (UDP)** `user:ext:jaeger-agent` [tracing/tracer.go:34]: Jaeger span reporting endpoint (thrift compact UDP)\n  - host: jaeger agent on mon 10.97.0.215:6831/udp (config key jaegerAddress; flag -jaegeraddr override); target_service: jaeger; usage: span reporting via otgrpc interceptor; sampling 1% default\n- **mongodb-user (user-db)** `user:ext:user-mongo` [cmd/user/db.go:39]: MongoDB user-db connection: startup seed+index, one-shot load into memory\n  - env_var: config.json key UserMongoAddress (repo snapshot mongodb-user:27017, live value unverified - config root-only); host: vps3 10.97.0.164:27022 (live ESTAB conns vps2->vps3:27022 verified); target_service: mongodb (8 instances), instance mongod@user; note: only startup activity; no runtime quer…\n\n### log_source\n- **journald hotel@user** `user:log:journal` [obs/metrics.go:88]: stdout zerolog -> journald via systemd hotel@user\n  - command: journalctl -u hotel@user --no-pager; format: zerolog console writer, RFC3339 timestamp, fields svc/caller; stdout -> journald via systemd; type: default (systemd captures stdout of /opt/hotel/current/bin/user); records: startup (config read, DB connect, seed count, consul register) + Trace-…\n\n### setting\n- **hotel config.json** `user:setting:config.json` [config.json:24]: Central JSON config read at startup: port, IP, mongo address, consul/jaeger addresses\n  - keys: [\"UserPort\", \"UserIP\", \"UserMongoAddress\", \"consulAddress\", \"jaegerAddress\"]; live_file: /etc/hotel/config.json (root:hotel 0640 - values unverified to monitor user); repo_snapshot: UserPort=8086, UserMongoAddress=mongodb-user:27017 (line 24-25); UserIP present (value masked in live); read: os…\n- **user.env + flags** `user:setting:user.env` [tune/setting.go:34]: Per-service env file + CLI flags tuning log level, metrics port, GC, tracing\n  - env_file: /etc/hotel/user.env (root-only, ~80 bytes like siblings - contents unverified); env_vars_read: [\"HOTEL_CONFIG (obs.ConfigPath)\", \"METRICS_PORT (obs.Init; 9086 observed live)\", \"LOG_LEVEL (tune.Init)\", \"GC (tune.Init)\"]; cli_flags: [\"-jaegeraddr (default from config.json)\", \"-consuladdr (de…\n\n### table\n- **user-db.user** `user:table:user` [cmd/user/db.go:49]: Only collection user uses: 501 seeded user docs {username, password=sha256}, read once at startup into memory\n  - columns: [\"username (string)\", \"password (string, sha256 hex)\"]; db: user-db on mongod@user vps3 :27022 (config key UserMongoAddress; repo snapshot mongodb-user:27017, live conn verified vps2->vps3:27022); index: username (created by SeedOnce); seed_docs: 501 (Cornell_0..Cornell_500); functions: [\"i…\n\n## Dependencies\n### framework\n- **google.golang.org/grpc** `user:dep:grpc` [go.mod:19]: gRPC framework: server + keepalive\n  - declared: v1.56.3 (go.mod); running: unverified; usage: gRPC server + keepalive\n\n### library\n- **github.com/google/uuid** `user:dep:uuid` [go.mod:7]: UUID for consul instance id\n  - declared: v1.4.0 (go.mod); running: unverified; usage: uuid for consul registration instance id\n- **github.com/grpc-ecosystem/grpc-opentracing** `user:dep:grpc-opentracing` [go.mod:8]: opentracing gRPC interceptor wrapping\n  - declared: v0.0.0-20180507213350-8e809c8a8645 (go.mod); running: unverified; usage: otgrpc.OpenTracingServerInterceptor in Server.Run\n- **github.com/hashicorp/consul/api** `user:dep:consul-api` [go.mod:10]: Consul agent API client used by registry\n  - declared: v1.26.1 (go.mod; replace hashicorp/consul => v1.15.7); running: unverified; usage: registry Register/Deregister srv-user\n- **github.com/prometheus/client_golang** `user:dep:prometheus-client` [go.mod:14]: Prometheus client exposing /metrics on METRICS_PORT\n  - declared: v1.17.0 (go.mod); running: unverified; note: client library only; /metrics on 9086\n- **github.com/rs/zerolog** `user:dep:zerolog` [go.mod:15]: Structured logging to stdout\n  - declared: v1.31.0 (go.mod); running: unverified; usage: structured logging to stdout (zerolog/log)\n- **github.com/uber/jaeger-client-go** `user:dep:jaeger-client` [go.mod:16]: Jaeger opentracing client, probabilistic sampling\n  - declared: v2.30.0+incompatible (go.mod); running: unverified; usage: tracer Init in main.go:50\n- **go.mongodb.org/mongo-driver** `user:dep:mongo-driver` [go.mod:17]: MongoDB driver: startup seed + one-shot load\n  - declared: v1.12.2 (go.mod); running: unverified; usage: startup seed + loadUsers Find\n",
+ "nodes": [
+  {
+   "id": "user:comp:registry",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client",
+   "summary": "Consul registration client (hashicorp/consul/api): Register/Deregister srv-user with gRPC check",
+   "details": {
+    "evidence": "registry.go:87-95; registered at server.go:75 (name=srv-user, uuid, IpAddr, Port), deregister on Shutdown/serve close",
+    "target": "consul agent :8500 (config key consulAddress; flag -consuladdr override)",
+    "consul_name": "srv-user",
+    "health_check": "gRPC check 5s/2s"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 87,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:12+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:comp:tracing",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "client",
+   "name": "tracing.Init (Jaeger)",
+   "summary": "Jaeger opentracing tracer, probabilistic sampling 1% default, reports spans to local agent",
+   "details": {
+    "evidence": "tracing/tracer.go:18; host from config.json jaegerAddress (flag -jaegeraddr override)",
+    "sampler": "probabilistic default 0.01, env JAEGER_SAMPLE_RATIO override (clamped to 1.0)",
+    "report": "UDP agent (thrift compact 6831)",
+    "service_name": "user"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 18,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:12+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:comp:seed",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "module",
+   "name": "initializeDatabase (seed)",
+   "summary": "Startup seed: generates 501 test users (Cornell_0..Cornell_500, sha256(password)), connects Mongo, SeedOnce(user-db.user) + username index",
+   "details": {
+    "func": "initializeDatabase(url) in cmd/user/db.go:19",
+    "collection": "user-db.user",
+    "seed_docs": "501 (i=0..500), username=Cornell_<i>, password=sha256(<i> x10)",
+    "index": "username (via obs.SeedOnce indexFields=[username])",
+    "obs_seed": "obs.SeedOnce inserts only when collection empty (30s ctx); CreateOne username index"
+   },
+   "source_file": "cmd/user/db.go",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:04+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:comp:loadUsers",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "module",
+   "name": "loadUsers",
+   "summary": "Startup loader: reads all user-db.user docs into an in-memory map[username]hash; runs once before serving",
+   "details": {
+    "func": "loadUsers(client *mongo.Client) map[string]string in services/user/server.go:109",
+    "called": "from Run() when s.users==nil",
+    "collection": "user-db.user",
+    "note": "in-memory snapshot; changes to Mongo require a restart to take effect"
+   },
+   "source_file": "services/user/server.go",
+   "source_line": 109,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:04+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:comp:obs",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "module",
+   "name": "obs (shared observability)",
+   "summary": "Shared package: zerolog, Prometheus metrics, gRPC interceptor chain, SeedOnce, MongoMonitor, lifecycle",
+   "details": {
+    "functions_used": [
+     "Init('user'): zerolog console to stdout + levelHook counter + /metrics on METRICS_PORT (obs/metrics.go:86)",
+     "ConfigPath(): $HOTEL_CONFIG or ./config.json (obs/lifecycle.go)",
+     "ServerOptions(otgrpc...): interceptor chain otgrpc tracing first then ServerInterceptor (metrics/panic->Internal) (obs/metrics.go)",
+     "ServeGRPC: health service + graceful shutdown (obs/lifecycle.go)",
+     "ClientOptions: ApplyURI + MongoMonitor (obs/seed.go:44)",
+     "SeedOnce: insert-when-empty + index (obs/seed.go:15)",
+     "Exit: os.Exit on Run err (main.go:72)"
+    ]
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 86,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:12+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:comp:tune",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "module",
+   "name": "tune (env tuning)",
+   "summary": "Reads LOG_LEVEL/GC env at startup; no memcache client used by this service",
+   "details": {
+    "called": "main.go:19 tune.Init()",
+    "env_vars_read": [
+     "LOG_LEVEL (unset->ErrorLevel; 'info'->InfoLevel)",
+     "GC"
+    ],
+    "note": "user service has no memcached dependency, so tune.NewMemCClient is not invoked here (unlike profile)"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:12+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:comp:Server",
+   "level": 2,
+   "service": "user",
+   "type": "component",
+   "kind": "service_class",
+   "name": "Server",
+   "summary": "gRPC Server struct (pb.UnimplementedUserServer); Run() builds grpc.Server with keepalive+interceptors, registers in consul, listens on :Port",
+   "details": {
+    "class": "user.Server",
+    "fields": "users map[string]string, uuid, Tracer, Registry, Port, IpAddr, MongoClient",
+    "run": "obs.Exit(srv.Run()); keepalive Timeout 120s PermitWithoutStream; TLS via tls.GetServerOpt if set",
+    "consul_name": "srv-user"
+   },
+   "source_file": "services/user/server.go",
+   "source_line": 27,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:04+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:grpc",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework: server + keepalive",
+   "details": {
+    "declared": "v1.56.3 (go.mod)",
+    "running": "unverified",
+    "usage": "gRPC server + keepalive"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:28+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:uuid",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/google/uuid",
+   "summary": "UUID for consul instance id",
+   "details": {
+    "declared": "v1.4.0 (go.mod)",
+    "running": "unverified",
+    "usage": "uuid for consul registration instance id"
+   },
+   "source_file": "go.mod",
+   "source_line": 7,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:29+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:grpc-opentracing",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/grpc-ecosystem/grpc-opentracing",
+   "summary": "opentracing gRPC interceptor wrapping",
+   "details": {
+    "declared": "v0.0.0-20180507213350-8e809c8a8645 (go.mod)",
+    "running": "unverified",
+    "usage": "otgrpc.OpenTracingServerInterceptor in Server.Run"
+   },
+   "source_file": "go.mod",
+   "source_line": 8,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:28+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:consul-api",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hashicorp/consul/api",
+   "summary": "Consul agent API client used by registry",
+   "details": {
+    "declared": "v1.26.1 (go.mod; replace hashicorp/consul => v1.15.7)",
+    "running": "unverified",
+    "usage": "registry Register/Deregister srv-user"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:28+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:prometheus-client",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/prometheus/client_golang",
+   "summary": "Prometheus client exposing /metrics on METRICS_PORT",
+   "details": {
+    "declared": "v1.17.0 (go.mod)",
+    "running": "unverified",
+    "note": "client library only; /metrics on 9086"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:29+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:zerolog",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "Structured logging to stdout",
+   "details": {
+    "declared": "v1.31.0 (go.mod)",
+    "running": "unverified",
+    "usage": "structured logging to stdout (zerolog/log)"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:29+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:jaeger-client",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/uber/jaeger-client-go",
+   "summary": "Jaeger opentracing client, probabilistic sampling",
+   "details": {
+    "declared": "v2.30.0+incompatible (go.mod)",
+    "running": "unverified",
+    "usage": "tracer Init in main.go:50"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:28+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:dep:mongo-driver",
+   "level": 2,
+   "service": "user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver: startup seed + one-shot load",
+   "details": {
+    "declared": "v1.12.2 (go.mod)",
+    "running": "unverified",
+    "usage": "startup seed + loadUsers Find"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:28+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:route:CheckUser",
+   "level": 2,
+   "service": "user",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "CheckUser",
+   "summary": "gRPC /user.User/CheckUser: verifies username+password (sha256) against in-memory user map; returns bool correct",
+   "details": {
+    "method": "POST (gRPC unary)",
+    "path": "/user.User/CheckUser",
+    "handler": "Server.CheckUser in services/user/server.go:90",
+    "request": "Request{username, password}",
+    "response": "Result{correct bool}",
+    "auth_path": "yes (login)",
+    "note": "password is sha256-hashed in the handler, then compared to stored hash; never logged"
+   },
+   "source_file": "services/user/server.go",
+   "source_line": 90,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:03+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:ext:consul-agent",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Consul agent API",
+   "summary": "Consul registration/health-check endpoint for srv-user",
+   "details": {
+    "host": "consul agent on vps1 :8500 (config key consulAddress; flag -consuladdr override)",
+    "target_service": "consul",
+    "usage": "Register/Deregister srv-user + gRPC check every 5s"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 87,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:17+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:ext:jaeger-agent",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Jaeger agent (UDP)",
+   "summary": "Jaeger span reporting endpoint (thrift compact UDP)",
+   "details": {
+    "host": "jaeger agent on mon 10.97.0.215:6831/udp (config key jaegerAddress; flag -jaegeraddr override)",
+    "target_service": "jaeger",
+    "usage": "span reporting via otgrpc interceptor; sampling 1% default"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:17+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:ext:user-mongo",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongodb-user (user-db)",
+   "summary": "MongoDB user-db connection: startup seed+index, one-shot load into memory",
+   "details": {
+    "env_var": "config.json key UserMongoAddress (repo snapshot mongodb-user:27017, live value unverified - config root-only)",
+    "host": "vps3 10.97.0.164:27022 (live ESTAB conns vps2->vps3:27022 verified)",
+    "target_service": "mongodb (8 instances), instance mongod@user",
+    "note": "only startup activity; no runtime queries"
+   },
+   "source_file": "cmd/user/db.go",
+   "source_line": 39,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:17+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:log:journal",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald hotel@user",
+   "summary": "stdout zerolog -> journald via systemd hotel@user",
+   "details": {
+    "command": "journalctl -u hotel@user --no-pager",
+    "format": "zerolog console writer, RFC3339 timestamp, fields svc/caller; stdout -> journald via systemd",
+    "type": "default (systemd captures stdout of /opt/hotel/current/bin/user)",
+    "records": "startup (config read, DB connect, seed count, consul register) + Trace-level CheckUser lines (level via LOG_LEVEL)",
+    "gap": "loadUsers error Msgf drops err text (server.go:113,119); no per-login audit log (only Trace)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:22+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:setting:config.json",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "hotel config.json",
+   "summary": "Central JSON config read at startup: port, IP, mongo address, consul/jaeger addresses",
+   "details": {
+    "keys": [
+     "UserPort",
+     "UserIP",
+     "UserMongoAddress",
+     "consulAddress",
+     "jaegerAddress"
+    ],
+    "live_file": "/etc/hotel/config.json (root:hotel 0640 - values unverified to monitor user)",
+    "repo_snapshot": "UserPort=8086, UserMongoAddress=mongodb-user:27017 (line 24-25); UserIP present (value masked in live)",
+    "read": "os.Open(obs.ConfigPath) in cmd/user/main.go:24"
+   },
+   "source_file": "config.json",
+   "source_line": 24,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:22+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:setting:user.env",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "user.env + flags",
+   "summary": "Per-service env file + CLI flags tuning log level, metrics port, GC, tracing",
+   "details": {
+    "env_file": "/etc/hotel/user.env (root-only, ~80 bytes like siblings - contents unverified)",
+    "env_vars_read": [
+     "HOTEL_CONFIG (obs.ConfigPath)",
+     "METRICS_PORT (obs.Init; 9086 observed live)",
+     "LOG_LEVEL (tune.Init)",
+     "GC (tune.Init)"
+    ],
+    "cli_flags": [
+     "-jaegeraddr (default from config.json)",
+     "-consuladdr (default from config.json)"
+    ]
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:22+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "user:table:user",
+   "level": 2,
+   "service": "user",
+   "type": "resource",
+   "kind": "table",
+   "name": "user-db.user",
+   "summary": "Only collection user uses: 501 seeded user docs {username, password=sha256}, read once at startup into memory",
+   "details": {
+    "columns": [
+     "username (string)",
+     "password (string, sha256 hex)"
+    ],
+    "db": "user-db on mongod@user vps3 :27022 (config key UserMongoAddress; repo snapshot mongodb-user:27017, live conn verified vps2->vps3:27022)",
+    "index": "username (created by SeedOnce)",
+    "seed_docs": "501 (Cornell_0..Cornell_500)",
+    "functions": [
+     "initializeDatabase in cmd/user/db.go:49 (write: SeedOnce insert-when-empty)",
+     "loadUsers in services/user/server.go:109 (read: Find all)"
+    ],
+    "note": "in-memory after load; no runtime reads/writes; password hashes, no plaintext"
+   },
+   "source_file": "cmd/user/db.go",
+   "source_line": 49,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:57:17+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 374,
+   "src": "svc:user",
+   "dst": "user:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 375,
+   "src": "svc:user",
+   "dst": "user:comp:loadUsers",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 379,
+   "src": "svc:user",
+   "dst": "user:comp:obs",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 377,
+   "src": "svc:user",
+   "dst": "user:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 376,
+   "src": "svc:user",
+   "dst": "user:comp:seed",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 378,
+   "src": "svc:user",
+   "dst": "user:comp:tracing",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 380,
+   "src": "svc:user",
+   "dst": "user:comp:tune",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 396,
+   "src": "svc:user",
+   "dst": "user:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 394,
+   "src": "svc:user",
+   "dst": "user:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 398,
+   "src": "svc:user",
+   "dst": "user:dep:grpc-opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 397,
+   "src": "svc:user",
+   "dst": "user:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 395,
+   "src": "svc:user",
+   "dst": "user:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 400,
+   "src": "svc:user",
+   "dst": "user:dep:prometheus-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 401,
+   "src": "svc:user",
+   "dst": "user:dep:uuid",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:59+00:00"
+  },
+  {
+   "id": 399,
+   "src": "svc:user",
+   "dst": "user:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 373,
+   "src": "svc:user",
+   "dst": "user:route:CheckUser",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:35+00:00"
+  },
+  {
+   "id": 393,
+   "src": "svc:user",
+   "dst": "user:table:user",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 381,
+   "src": "user:route:CheckUser",
+   "dst": "user:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:40+00:00"
+  },
+  {
+   "id": 385,
+   "src": "user:comp:loadUsers",
+   "dst": "user:ext:user-mongo",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "port": 27022
+   },
+   "updated_at": "2026-12-03T00:57:54+00:00"
+  },
+  {
+   "id": 383,
+   "src": "user:comp:loadUsers",
+   "dst": "user:table:user",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "Find all docs at startup (server.go:111)"
+   },
+   "updated_at": "2026-12-03T00:57:40+00:00"
+  },
+  {
+   "id": 387,
+   "src": "user:comp:registry",
+   "dst": "user:ext:consul-agent",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "port": 8500
+   },
+   "updated_at": "2026-12-03T00:57:54+00:00"
+  },
+  {
+   "id": 386,
+   "src": "user:comp:seed",
+   "dst": "user:ext:user-mongo",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "port": 27022
+   },
+   "updated_at": "2026-12-03T00:57:54+00:00"
+  },
+  {
+   "id": 384,
+   "src": "user:comp:seed",
+   "dst": "user:table:user",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "note": "SeedOnce insert-when-empty 501 docs + username index (cmd/user/db.go:49-53)"
+   },
+   "updated_at": "2026-12-03T00:57:40+00:00"
+  },
+  {
+   "id": 392,
+   "src": "user:comp:tracing",
+   "dst": "user:ext:jaeger-agent",
+   "type": "uses",
+   "details": {
+    "action": "publish",
+    "port": "6831/udp"
+   },
+   "updated_at": "2026-12-03T00:57:58+00:00"
+  },
+  {
+   "id": 382,
+   "src": "user:route:CheckUser",
+   "dst": "user:table:user",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "reads in-memory snapshot loaded from user-db.user at startup; no direct DB call in handler"
+   },
+   "updated_at": "2026-12-03T00:57:40+00:00"
+  },
+  {
+   "id": 402,
+   "src": "svc:user",
+   "dst": "user:log:journal",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T00:57:59+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "7 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "8 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

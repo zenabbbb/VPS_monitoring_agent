@@ -8,14 +8,14 @@ code path, and either prove it or rule it out.
 </objective>
 
 <inputs>
-The symptom start time from the trigger, the failing path (error line or stack trace), the code copy (git_log /
-git_diff), the servers (file dates, process start times), and the logs (read_log).
+The symptom start time from the trigger, the failing path (error line or stack trace), the code copy (current code
+only), the servers (file dates, process start times), and the logs (read_log).
 </inputs>
 
 <steps>
 Step 1 - List the changes near the start time
   Goal: a complete list of candidates, newest first.
-  Action: code (git_log on the code copy, git_diff between the snapshots around the start), config files
+  Action: code (the app's files and binaries on the servers: their dates), config files
   (`find <config folders> -newermt '<time>' -type f`, `stat -c '%y %n' <file>`, and a backup or earlier copy to
   compare with, if one exists), packages (their install times), restarts (process start times, the process
   manager's log).
@@ -56,9 +56,9 @@ Step 5 - Rule out or go deeper
 
 <examples>
 Example 1 - code deploy (cause found).
-Symptom: 500 errors on /orders from 10:02. Changes: git_log shows a snapshot at 10:00 changing orders/service.py;
-the first-error bucket is 10:02. The stack trace ends in orders/service.py line 88, inside the changed function,
-which now reads a field the old rows do not have. Verdict: root_cause, with the diff hunk and the trace line.
+Symptom: 500 errors on /orders from 10:02. Changes: the app's files on the server are dated 10:00
+(stat); the first-error bucket is 10:02. The stack trace ends in orders/service.py line 88, which reads a field the
+old rows do not have. Verdict: root_cause, with the code line and the trace line.
 
 Example 2 - config change (ruled out).
 Symptom: slow pages from 16:40. A config file was edited at 18:05 (stat). Errors started 16:40, before the edit.

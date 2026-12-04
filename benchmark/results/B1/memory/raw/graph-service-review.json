@@ -1,0 +1,821 @@
+{
+ "markdown": "# Service review (Level 2)\n\nGo gRPC review service (port 8088): GetReviews returns per-hotel reviews from memcached (no TTL) backed by mongodb-review:27023 (db review-db, collection reviews).\n\n- code_folder: cmd/review, services/review; config: /etc/hotel/config.json (ReviewPort=8088, ReviewMongoAddress, ReviewMemcAddress, ReviewIP, consulAddress, jaegerAddress; repo snapshot, live root-only), /etc/hotel/review.env; deploy_path: /opt/hotel/current/bin/review; systemd hotel@review.service; e…\n\n## Entry points\n### backend_route\n- **GetReviews (gRPC)** `review:route:GetReviews` [services/review/proto/review.proto:8]: Only RPC: hotelId -> reviews for that hotel; called by frontend /review after user check.\n  - handler: (*Server).GetReviews in services/review/server.go:111; method: gRPC /review.Review/GetReviews; only_caller: frontend /review HTTP handler (services/frontend/server.go:363-401, via initReviewClient('srv-review') consul discovery, server.go:134); request: hotelId; response: repeated ReviewCom…\n  - passes through: Server, obs (metrics/interceptor)\n  - uses: memcached hotel review cache (read)\n\n## Components\n### client\n- **registry (consul client)** `review:comp:registry` [registry/registry.go:77]: Registers/deregisters srv-review with consul on start/exit.\n  - check: gRPC check every 5s timeout 2s, DeregisterCriticalServiceAfter 30m (registry/registry.go:85-95); client: registry.NewClient(consulAddress) from config.json; registers name srv-review, id uuid, address from config ReviewIP (falls back to getLocalIP first non-loopback IPv4)\n  - uses: consul agent (call)\n- **tracing (jaeger client)** `review:comp:tracing` [tracing/tracer.go:18]: Jaeger tracer init (probabilistic 1% default) + otgrpc server interceptor + per-step client spans.\n  - client: uber/jaeger-client-go; spans 'memcached_get_review' and 'mongo_review' in GetReviews; tracer reports to jaeger agent at jaegerAddress from config.json (flag -jaegeraddr overrides); reporting: udp 6831 to agent (mon host); BufferFlushInterval 1s, LogSpans false; sampling: probabilistic defaul…\n  - uses: jaeger agent (call)\n\n### middleware\n- **obs (metrics/interceptor)** `review:comp:obs` [obs/interceptors.go:40]: Shared middleware: gRPC interceptor recovers panics -> codes.Internal, counts/times requests, logs failures; exports metrics on :9088.\n  - functions: obs.ServerInterceptor (obs/interceptors.go:40) + obs.ServeGRPC/obs.Init(\"review\"); also registers gRPC health service (Health/Check series live in metrics); metrics: grpc_server_requests_total + grpc_server_request_duration_seconds (method=/review.Review/GetReviews, /grpc.health.v1.Health…\n\n### module\n- **Startup DB init/seed** `review:comp:startup` [cmd/review/db.go:25]: On start: connect to review-db, seed reviews collection with 6 sample docs if empty, ensure hotelId index.\n  - class: initializeDatabase(url) in cmd/review/db.go:25; behavior: mongo.Connect via obs.ClientOptions (adds Mongo command monitor); seeds 6 docs into review-db.reviews when empty via obs.SeedOnce(collection, newReviews, \"hotelId\") (30s ctx timeout); log.Fatal on seed error; log_bug: db.go:99 hardcode…\n  - uses: MongoDB review-db (mongodb-review) (call), review-db.reviews (write)\n- **tune (runtime tuning)** `review:comp:tune` [tune/setting.go:96]: Env-driven GC percent, zerolog level, memcached client timeout (used for the review memc client).\n  - env: GC (default 100), LOG_LEVEL (default info; note: case-sensitive 'INFO'/'ERROR' accepted, 'info' works), MEMC_TIMEOUT (default 2s), plus JAEGER_SAMPLE_RATIO (tracing pkg); memcache_client: tune.NewMemCClient2(ReviewMemcAddress): Timeout=MEMC_TIMEOUT seconds (default 2), MaxIdleConns=512; panics …\n\n### service_class\n- **Server** `review:comp:Server` [services/review/server.go:38]: gRPC server: wires Mongo client, memcached client, consul registry, jaeger tracer; Run() starts listener and registration.\n  - class: review.Server; embeds: pb.UnimplementedReviewServer; startup: Run() at server.go:51: grpc server with keepalive (120s timeout, PermitWithoutStream), optional tls.GetServerOpt(), obs.ServerOptions(otgrpc interceptor); listens :Port; registers srv-review in consul (uuid id); serves via obs.Serv…\n  - uses: memcached-review (call), MongoDB review-db (mongodb-review) (call), review-db.reviews (read)\n\n## Resources\n### cache\n- **memcached hotel review cache** `review:cache:reviews` [services/review/server.go:120]: memcached-review:11214, key=<hotelId>, value=JSON of reviews, no TTL (stale forever after first miss).\n  - host: memcached-review (memcached@review on vps2, port 11214 per /etc/memcached-review.conf -m 64; live ESTAB 127.0.0.1:11214 verified); key_pattern: <hotelId> (raw hotel id string, e.g. \"1\"); note: ReviewMemcAddress in repo snapshot config.json is memcached-review:11211 (docker-style); live unit us…\n\n### external_api\n- **MongoDB review-db (mongodb-review)** `review:ext:mongodb` [cmd/review/db.go:84]: read/write of review-db.reviews on mongod@review.\n  - calls: Find({hotelId}) (read) + InsertMany at startup seed (write, only when empty) + index create; env_var: config.json key ReviewMongoAddress -> mongodb://<value> (cmd/review/db.go:84); host: mongodb-review = 10.97.0.164:27023 (vps3, mongod@review); live ESTAB 10.97.0.232:58048->10.97.0.164:27023 …\n- **consul agent** `review:ext:consul` [cmd/review/main.go:73]: Registers srv-review at startup, deregisters at exit; frontend resolves the service through it.\n  - calls: ServiceRegister/ServiceDeregister via agent API :8500; gRPC health check every 5s, timeout 2s; env_var: config.json key consulAddress (flag -consuladdr overrides); host: 10.97.0.126:8500 (consul agent on vps1; address value itself root-only, unverified); live_value: unverified (root-only conf…\n- **jaeger agent** `review:ext:jaeger` [cmd/review/main.go:66]: Traces (service name 'review') to jaeger agent, 1% sampling by default.\n  - calls: traces reported udp 6831 (jaeger thrift compact); env_var: config.json key jaegerAddress (flag -jaegeraddr overrides); host: jaeger on mon 10.97.0.215 (agent port 6831/udp; address value root-only, unverified - mon runs jaeger per L1 host:mon); host_live: 10.97.0.215:6831/udp\n- **memcached-review** `review:ext:memcached` [cmd/review/main.go:49]: Cache in front of Mongo: per-hotelId JSON, 2s default client timeout.\n  - calls: Get(hotelId) on each request, Set(hotelId, json) on miss; env_var: config.json key ReviewMemcAddress (tune.NewMemCClient2 parses comma list); host: memcached-review = 10.97.0.232:11214 (vps2 local, memcached@review); live ESTAB 127.0.0.1:11214 verified; repo_value: memcached-review:11211 (con…\n\n### log_source\n- **journald (hotel@review)** `review:log:journald` [obs/interceptors.go:57]: All app logs go to journald via stdout; no file logs.\n  - command: journalctl -u hotel@review (zerolog JSON to stdout, default level info per tune default); custom: default (systemd journal) with structured JSON log lines; app_log_messages_total{level} counters confirm levels error/info/panic are produced; format: zerolog JSON on stdout, captured by journa…\n\n### setting\n- **config.json (hotel config)** `review:setting:config` [config.json:10]: Review* keys + consulAddress/jaegerAddress; live file at /etc/hotel/config.json.\n  - keys_used: ReviewPort, ReviewMongoAddress, ReviewMemcAddress, ReviewIP, consulAddress, jaegerAddress; live_location: /etc/hotel/config.json (root-only 0640 - live values unverified); path: config.json (repo snapshot); repo_values: ReviewPort=8088, ReviewMongoAddress=mongodb-review:27017, ReviewMemcA…\n- **review.env** `review:setting:env` [cmd/review/main.go:22]: Per-service env file: log level, GC, memc timeout, jaeger sampling ratio.\n  - env: GC, LOG_LEVEL, MEMC_TIMEOUT (tune/setting.go), JAEGER_SAMPLE_RATIO (tracing/tracer.go); HOTEL_CONFIG=/etc/hotel/config.json per unit env; live_values: unverified (root-only file); path: /etc/hotel/review.env (loaded by hotel@review.service)\n\n### table\n- **review-db.reviews** `review:table:reviews` [cmd/review/db.go:11]: Only collection: one document per review, seeded at startup when empty, hotelId index.\n  - columns: [\"reviewId\", \"hotelId\", \"name\", \"rating\", \"description\", \"images{url,default}\"]; db: review-db on mongodb-review (mongod@review, vps3:27023; live ESTAB vps2->vps3:27023 verified); functions: initializeDatabase seeds 6 docs + creates hotelId index when collection empty (cmd/review/db.go:94-9…\n\n## Dependencies\n### framework\n- **google.golang.org/grpc** `review:dep:grpc` [go.mod:19]: gRPC framework.\n  - declared: v1.56.3 (go.mod:19); role: gRPC server + keepalive\n\n### library\n- **github.com/bradfitz/gomemcache** `review:dep:gomemcache` [go.mod:6]: Memcached client.\n  - declared: v0.0.0-20230905024940 (go.mod:6); role: memcached client via tune.NewMemCClient2\n- **github.com/rs/zerolog** `review:dep:zerolog` [go.mod:15]: Logging.\n  - declared: v1.31.0 (go.mod:15); role: structured logging to stdout -> journald\n- **go.mongodb.org/mongo-driver** `review:dep:mongo-driver` [go.mod:17]: MongoDB driver.\n  - declared: v1.12.2 (go.mod:17); role: mongo driver; obs.ClientOptions adds command monitor\n- **hashicorp/consul/api** `review:dep:consul-api` [go.mod:10]: Consul API client.\n  - declared: v1.26.1 (go.mod:10) with replace consul -> v1.15.7 (go.mod:68); role: service registration + frontend-side name resolution\n- **jaeger-client-go + opentracing** `review:dep:jaeger-client` [go.mod:16]: Distributed tracing.\n  - declared: jaeger-client-go v2.30.0 (go.mod:16) + opentracing-go v1.2.0 (go.mod:13) + grpc-opentracing v0.0.0-20180507 (go.mod:8); role: spans to jaeger agent\n- **prometheus/client_golang** `review:dep:promclient` [go.mod:14]: Prometheus client (obs package).\n  - declared: v1.17.0 (go.mod:14); role: obs metrics on :9088\n",
+ "nodes": [
+  {
+   "id": "review:comp:registry",
+   "level": 2,
+   "service": "review",
+   "type": "component",
+   "kind": "client",
+   "name": "registry (consul client)",
+   "summary": "Registers/deregisters srv-review with consul on start/exit.",
+   "details": {
+    "check": "gRPC check every 5s timeout 2s, DeregisterCriticalServiceAfter 30m (registry/registry.go:85-95)",
+    "client": "registry.NewClient(consulAddress) from config.json; registers name srv-review, id uuid, address from config ReviewIP (falls back to getLocalIP first non-loopback IPv4)"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 77,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:comp:tracing",
+   "level": 2,
+   "service": "review",
+   "type": "component",
+   "kind": "client",
+   "name": "tracing (jaeger client)",
+   "summary": "Jaeger tracer init (probabilistic 1% default) + otgrpc server interceptor + per-step client spans.",
+   "details": {
+    "client": "uber/jaeger-client-go; spans 'memcached_get_review' and 'mongo_review' in GetReviews; tracer reports to jaeger agent at jaegerAddress from config.json (flag -jaegeraddr overrides)",
+    "reporting": "udp 6831 to agent (mon host); BufferFlushInterval 1s, LogSpans false",
+    "sampling": "probabilistic default 0.01 (1%), env JAEGER_SAMPLE_RATIO overrides (tracing/tracer.go:14,30)"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 18,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:comp:obs",
+   "level": 2,
+   "service": "review",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs (metrics/interceptor)",
+   "summary": "Shared middleware: gRPC interceptor recovers panics -> codes.Internal, counts/times requests, logs failures; exports metrics on :9088.",
+   "details": {
+    "functions": "obs.ServerInterceptor (obs/interceptors.go:40) + obs.ServeGRPC/obs.Init(\"review\"); also registers gRPC health service (Health/Check series live in metrics)",
+    "metrics": "grpc_server_requests_total + grpc_server_request_duration_seconds (method=/review.Review/GetReviews, /grpc.health.v1.Health/Check), app_log_messages_total, app_panics_total, cache_requests_total{result}, mongo command monitor metrics, go_* runtime",
+    "port": "9088 /metrics",
+    "prometheus": "job hotel, instance vps2:9088, label service=review (live series verified)"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:comp:startup",
+   "level": 2,
+   "service": "review",
+   "type": "component",
+   "kind": "module",
+   "name": "Startup DB init/seed",
+   "summary": "On start: connect to review-db, seed reviews collection with 6 sample docs if empty, ensure hotelId index.",
+   "details": {
+    "class": "initializeDatabase(url) in cmd/review/db.go:25",
+    "behavior": "mongo.Connect via obs.ClientOptions (adds Mongo command monitor); seeds 6 docs into review-db.reviews when empty via obs.SeedOnce(collection, newReviews, \"hotelId\") (30s ctx timeout); log.Fatal on seed error",
+    "log_bug": "db.go:99 hardcodes 'Successfully inserted test data into rate DB' (copy-paste from rate)"
+   },
+   "source_file": "cmd/review/db.go",
+   "source_line": 25,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:comp:tune",
+   "level": 2,
+   "service": "review",
+   "type": "component",
+   "kind": "module",
+   "name": "tune (runtime tuning)",
+   "summary": "Env-driven GC percent, zerolog level, memcached client timeout (used for the review memc client).",
+   "details": {
+    "env": "GC (default 100), LOG_LEVEL (default info; note: case-sensitive 'INFO'/'ERROR' accepted, 'info' works), MEMC_TIMEOUT (default 2s), plus JAEGER_SAMPLE_RATIO (tracing pkg)",
+    "memcache_client": "tune.NewMemCClient2(ReviewMemcAddress): Timeout=MEMC_TIMEOUT seconds (default 2), MaxIdleConns=512; panics early on unparseable address",
+    "note": "main.go has commented-out manual client with Timeout 2s/MaxIdleConns 512 (server.go:46-48)"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 96,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:comp:Server",
+   "level": 2,
+   "service": "review",
+   "type": "component",
+   "kind": "service_class",
+   "name": "Server",
+   "summary": "gRPC server: wires Mongo client, memcached client, consul registry, jaeger tracer; Run() starts listener and registration.",
+   "details": {
+    "class": "review.Server",
+    "embeds": "pb.UnimplementedReviewServer",
+    "startup": "Run() at server.go:51: grpc server with keepalive (120s timeout, PermitWithoutStream), optional tls.GetServerOpt(), obs.ServerOptions(otgrpc interceptor); listens :Port; registers srv-review in consul (uuid id); serves via obs.ServeGRPC with deregister on exit"
+   },
+   "source_file": "services/review/server.go",
+   "source_line": 38,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:grpc",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework.",
+   "details": {
+    "declared": "v1.56.3 (go.mod:19)",
+    "role": "gRPC server + keepalive"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:gomemcache",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/bradfitz/gomemcache",
+   "summary": "Memcached client.",
+   "details": {
+    "declared": "v0.0.0-20230905024940 (go.mod:6)",
+    "role": "memcached client via tune.NewMemCClient2"
+   },
+   "source_file": "go.mod",
+   "source_line": 6,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:zerolog",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "Logging.",
+   "details": {
+    "declared": "v1.31.0 (go.mod:15)",
+    "role": "structured logging to stdout -> journald"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:mongo-driver",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver.",
+   "details": {
+    "declared": "v1.12.2 (go.mod:17)",
+    "role": "mongo driver; obs.ClientOptions adds command monitor"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:consul-api",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "library",
+   "name": "hashicorp/consul/api",
+   "summary": "Consul API client.",
+   "details": {
+    "declared": "v1.26.1 (go.mod:10) with replace consul -> v1.15.7 (go.mod:68)",
+    "role": "service registration + frontend-side name resolution"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:jaeger-client",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "library",
+   "name": "jaeger-client-go + opentracing",
+   "summary": "Distributed tracing.",
+   "details": {
+    "declared": "jaeger-client-go v2.30.0 (go.mod:16) + opentracing-go v1.2.0 (go.mod:13) + grpc-opentracing v0.0.0-20180507 (go.mod:8)",
+    "role": "spans to jaeger agent"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:dep:promclient",
+   "level": 2,
+   "service": "review",
+   "type": "dependency",
+   "kind": "library",
+   "name": "prometheus/client_golang",
+   "summary": "Prometheus client (obs package).",
+   "details": {
+    "declared": "v1.17.0 (go.mod:14)",
+    "role": "obs metrics on :9088"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:route:GetReviews",
+   "level": 2,
+   "service": "review",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "GetReviews (gRPC)",
+   "summary": "Only RPC: hotelId -> reviews for that hotel; called by frontend /review after user check.",
+   "details": {
+    "handler": "(*Server).GetReviews in services/review/server.go:111",
+    "method": "gRPC /review.Review/GetReviews",
+    "only_caller": "frontend /review HTTP handler (services/frontend/server.go:363-401, via initReviewClient('srv-review') consul discovery, server.go:134)",
+    "request": "hotelId",
+    "response": "repeated ReviewComm {reviewId, hotelId, name, rating, description, images{url,default}}",
+    "verified_live": "1 ESTAB vps1->vps2:8088 at map time"
+   },
+   "source_file": "services/review/proto/review.proto",
+   "source_line": 8,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:cache:reviews",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "cache",
+   "name": "memcached hotel review cache",
+   "summary": "memcached-review:11214, key=<hotelId>, value=JSON of reviews, no TTL (stale forever after first miss).",
+   "details": {
+    "host": "memcached-review (memcached@review on vps2, port 11214 per /etc/memcached-review.conf -m 64; live ESTAB 127.0.0.1:11214 verified)",
+    "key_pattern": "<hotelId> (raw hotel id string, e.g. \"1\")",
+    "note": "ReviewMemcAddress in repo snapshot config.json is memcached-review:11211 (docker-style); live unit uses 11214 - live config unverified (root-only)",
+    "set": "s.MemcClient.Set(&memcache.Item{Key: hotelId, Value: json}) at server.go:163, no TTL, no flags",
+    "stored": "JSON array of ReviewComm objects (marshalled from ReviewHelper list); on a Mongo failure after empty read it stores \"[]\"; on unmarshal failure of a cached value the handler log.Panic()s (recovered by obs -> codes.Internal)",
+    "unmarshal": "Get + json.Unmarshal at server.go:120-169"
+   },
+   "source_file": "services/review/server.go",
+   "source_line": 120,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:ext:mongodb",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "MongoDB review-db (mongodb-review)",
+   "summary": "read/write of review-db.reviews on mongod@review.",
+   "details": {
+    "calls": "Find({hotelId}) (read) + InsertMany at startup seed (write, only when empty) + index create",
+    "env_var": "config.json key ReviewMongoAddress -> mongodb://<value> (cmd/review/db.go:84)",
+    "host": "mongodb-review = 10.97.0.164:27023 (vps3, mongod@review); live ESTAB 10.97.0.232:58048->10.97.0.164:27023 verified",
+    "repo_value": "mongodb-review:27017 (config.json line 11; docker-style host/port - live value unverified, root-only)",
+    "timeout_retries": "mongo-driver defaults; obs.ClientOptions applies URI + Mongo command monitor"
+   },
+   "source_file": "cmd/review/db.go",
+   "source_line": 84,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:ext:consul",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent",
+   "summary": "Registers srv-review at startup, deregisters at exit; frontend resolves the service through it.",
+   "details": {
+    "calls": "ServiceRegister/ServiceDeregister via agent API :8500; gRPC health check every 5s, timeout 2s",
+    "env_var": "config.json key consulAddress (flag -consuladdr overrides)",
+    "host": "10.97.0.126:8500 (consul agent on vps1; address value itself root-only, unverified)",
+    "live_value": "unverified (root-only config)"
+   },
+   "source_file": "cmd/review/main.go",
+   "source_line": 73,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:51:08+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:ext:jaeger",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent",
+   "summary": "Traces (service name 'review') to jaeger agent, 1% sampling by default.",
+   "details": {
+    "calls": "traces reported udp 6831 (jaeger thrift compact)",
+    "env_var": "config.json key jaegerAddress (flag -jaegeraddr overrides)",
+    "host": "jaeger on mon 10.97.0.215 (agent port 6831/udp; address value root-only, unverified - mon runs jaeger per L1 host:mon)",
+    "host_live": "10.97.0.215:6831/udp"
+   },
+   "source_file": "cmd/review/main.go",
+   "source_line": 66,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:ext:memcached",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "memcached-review",
+   "summary": "Cache in front of Mongo: per-hotelId JSON, 2s default client timeout.",
+   "details": {
+    "calls": "Get(hotelId) on each request, Set(hotelId, json) on miss",
+    "env_var": "config.json key ReviewMemcAddress (tune.NewMemCClient2 parses comma list)",
+    "host": "memcached-review = 10.97.0.232:11214 (vps2 local, memcached@review); live ESTAB 127.0.0.1:11214 verified",
+    "repo_value": "memcached-review:11211 (config.json line 12; docker-style - live value unverified, root-only)",
+    "timeout_retries": "Timeout = MEMC_TIMEOUT env seconds, default 2 (tune/setting.go:55-62,80-93); no retries (gomemcache single-server list)"
+   },
+   "source_file": "cmd/review/main.go",
+   "source_line": 49,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:log:journald",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald (hotel@review)",
+   "summary": "All app logs go to journald via stdout; no file logs.",
+   "details": {
+    "command": "journalctl -u hotel@review (zerolog JSON to stdout, default level info per tune default)",
+    "custom": "default (systemd journal) with structured JSON log lines; app_log_messages_total{level} counters confirm levels error/info/panic are produced",
+    "format": "zerolog JSON on stdout, captured by journald",
+    "records": "startup config reads, DB/memc init, consul registration, request failures with method+code, recovered panics, memc trace on hit (trace level only)"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 57,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:51:08+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:setting:config",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "setting",
+   "name": "config.json (hotel config)",
+   "summary": "Review* keys + consulAddress/jaegerAddress; live file at /etc/hotel/config.json.",
+   "details": {
+    "keys_used": "ReviewPort, ReviewMongoAddress, ReviewMemcAddress, ReviewIP, consulAddress, jaegerAddress",
+    "live_location": "/etc/hotel/config.json (root-only 0640 - live values unverified)",
+    "path": "config.json (repo snapshot)",
+    "repo_values": "ReviewPort=8088, ReviewMongoAddress=mongodb-review:27017, ReviewMemcAddress=memcached-review:11211 (docker-style; live ports verified 27023/11214 via ss, live file unreadable)",
+    "role": "all config read at startup into map[string]string (cmd/review/main.go:33-56); flags -jaegeraddr/-consuladdr default from this file"
+   },
+   "source_file": "config.json",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:setting:env",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "setting",
+   "name": "review.env",
+   "summary": "Per-service env file: log level, GC, memc timeout, jaeger sampling ratio.",
+   "details": {
+    "env": "GC, LOG_LEVEL, MEMC_TIMEOUT (tune/setting.go), JAEGER_SAMPLE_RATIO (tracing/tracer.go); HOTEL_CONFIG=/etc/hotel/config.json per unit env",
+    "live_values": "unverified (root-only file)",
+    "path": "/etc/hotel/review.env (loaded by hotel@review.service)"
+   },
+   "source_file": "cmd/review/main.go",
+   "source_line": 22,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:51:08+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "review:table:reviews",
+   "level": 2,
+   "service": "review",
+   "type": "resource",
+   "kind": "table",
+   "name": "review-db.reviews",
+   "summary": "Only collection: one document per review, seeded at startup when empty, hotelId index.",
+   "details": {
+    "columns": [
+     "reviewId",
+     "hotelId",
+     "name",
+     "rating",
+     "description",
+     "images{url,default}"
+    ],
+    "db": "review-db on mongodb-review (mongod@review, vps3:27023; live ESTAB vps2->vps3:27023 verified)",
+    "functions": "initializeDatabase seeds 6 docs + creates hotelId index when collection empty (cmd/review/db.go:94-95); obs.SeedOnce inserts+ensures index (obs/seed.go:15); (*Server).GetReviews does Find({hotelId}) on cache miss (services/review/server.go:133-142)",
+    "indexes": [
+     "hotelId (asc, created by SeedOnce)"
+    ],
+    "seed_docs": 6,
+    "write_behavior": "seed-on-start only; GetReviews is read-only, no review create/update path exists"
+   },
+   "source_file": "cmd/review/db.go",
+   "source_line": 11,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:50:57+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 322,
+   "src": "svc:review",
+   "dst": "review:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 324,
+   "src": "svc:review",
+   "dst": "review:comp:obs",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 325,
+   "src": "svc:review",
+   "dst": "review:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 323,
+   "src": "svc:review",
+   "dst": "review:comp:startup",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 326,
+   "src": "svc:review",
+   "dst": "review:comp:tracing",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 327,
+   "src": "svc:review",
+   "dst": "review:comp:tune",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 350,
+   "src": "svc:review",
+   "dst": "review:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 347,
+   "src": "svc:review",
+   "dst": "review:dep:gomemcache",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 345,
+   "src": "svc:review",
+   "dst": "review:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 349,
+   "src": "svc:review",
+   "dst": "review:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 346,
+   "src": "svc:review",
+   "dst": "review:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 351,
+   "src": "svc:review",
+   "dst": "review:dep:promclient",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 348,
+   "src": "svc:review",
+   "dst": "review:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 321,
+   "src": "svc:review",
+   "dst": "review:route:GetReviews",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 343,
+   "src": "svc:review",
+   "dst": "review:cache:reviews",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 342,
+   "src": "svc:review",
+   "dst": "review:table:reviews",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  },
+  {
+   "id": 329,
+   "src": "review:route:GetReviews",
+   "dst": "review:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 328,
+   "src": "review:route:GetReviews",
+   "dst": "review:comp:obs",
+   "type": "passes_through",
+   "details": {
+    "note": "every gRPC request is wrapped by otgrpc + obs.ServerInterceptor (metrics, panic recovery, failure logging)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 333,
+   "src": "review:comp:Server",
+   "dst": "review:ext:memcached",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "Set(hotelId, json) on cache miss (server.go:163)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 334,
+   "src": "review:comp:Server",
+   "dst": "review:ext:mongodb",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "via": "mongo.Connect + Find (db.go:88, server.go:135)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 331,
+   "src": "review:comp:Server",
+   "dst": "review:table:reviews",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "handler also writes on miss: Set(hotelId, json), no TTL (server.go:163)",
+    "via": "Find({hotelId}) on cache miss (server.go:133-142)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 336,
+   "src": "review:comp:registry",
+   "dst": "review:ext:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "via": "Agent().ServiceRegister/ServiceDeregister (registry/registry.go:98,103)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 335,
+   "src": "review:comp:startup",
+   "dst": "review:ext:mongodb",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "via": "mongo.Connect at startup (db.go:88)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 332,
+   "src": "review:comp:startup",
+   "dst": "review:table:reviews",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "note": "only at startup, only when collection empty",
+    "via": "InsertMany 6 docs + create hotelId index (db.go:94-95, obs/seed.go:15)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 337,
+   "src": "review:comp:tracing",
+   "dst": "review:ext:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "via": "jaeger agent udp 6831, probabilistic sampling 1% default (tracing/tracer.go)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 330,
+   "src": "review:route:GetReviews",
+   "dst": "review:cache:reviews",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "via": "Get(hotelId) on every request (server.go:120)"
+   },
+   "updated_at": "2026-12-03T00:51:22+00:00"
+  },
+  {
+   "id": 344,
+   "src": "svc:review",
+   "dst": "review:log:journald",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T00:51:31+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "6 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "7 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

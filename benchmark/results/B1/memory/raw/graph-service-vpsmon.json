@@ -1,0 +1,535 @@
+{
+ "markdown": "# Service vpsmon (Level 2)\n\nVPS Monitor agent daemon on mon (python, /opt/vpsmon); this is the monitoring system itself, not part of the hotel app.\n\n- code_folder: none (third-party); config: /etc/vpsmon/config.yaml (single file, no includes); /etc/vpsmon/master.key (encryption key, secrets live in /var/lib/vpsmon/secrets.enc); data_dir: /var/lib/vpsmon (vpsmon.db sqlite, memory/, patches/, repo/ code copy, known_hosts, secrets.enc); deploy_path: …\n\n## Entry points\n### backend_route\n- **POST /api/alertmanager** `vpsmon:route:POST /api/alertmanager` [vpsmon/api/monitor_routes.py]\n  - handler: POST /api/alertmanager (route in api/monitor_routes.py); token auth via /etc/prometheus/vpsmon-alert-token (credentials_file, masked); note: alertmanager default receiver 'vpsmon' sends all alerts here; verified: /etc/prometheus/alertmanager.yml line 11\n  - uses: vpsmon.db (sqlite) (write)\n\n### listener\n- **vpsmon web/dashboard :8080** `vpsmon:listener:8080`\n  - bind: 127.0.0.1:8080 (loopback, verified via ss -tlnp); handler: FastAPI app (vpsmon.web) - dashboard + API + MCP; port: 8080; verified: LISTEN 127.0.0.1:8080 on mon\n\n## Components\n### client\n- **writeflow (Jev safety + patch apply)** `vpsmon:comp:writeflow` [vpsmon/writeflow/jev.py]\n  - description: Write-flow (config/code log change suggestions): Jev safety checks against api.typesafe.ai (model jev-latest, thresholds in config), apply/undo/restore, patches stored in /var/lib/vpsmon/patches/; location: vpsmon/writeflow/jev.py, apply.py, effects.py\n  - uses: Jev safety API (typesafe.ai) (call)\n\n### middleware\n- **MCP server (/mcp)** `vpsmon:comp:mcp` [vpsmon/mcpserver.py]\n  - description: MCP (Model Context Protocol) server mounted at /mcp with BearerAuth (tokens managed via /api/mcp-tokens); returns 409 setup_required before setup done; location: vpsmon/mcpserver.py; routing in vpsmon/main.py app()\n\n### module\n- **bubblewrap script sandbox** `vpsmon:comp:sandbox` [vpsmon/sandbox.py]\n  - description: Bubblewrap-based sandbox for agent run_script (python/bash, repo read-only at /repo, no network, 60s); self-tested at startup (log.error SANDBOX BROKEN on failure); ProtectKernelTunables must stay off for --proc mounts; location: vpsmon/sandbox.py\n\n### service_class\n- **investigation runner** `vpsmon:comp:inv-runner` [vpsmon/monitor/runner.py]\n  - description: Monitoring agent: investigation runs (intake, forums, playbooks, log analysis), max_parallel=1 from config, recovered/scheduled on restart; location: vpsmon/monitor/runner.py + vpsmon/monitor/intake.py, playbooks/\n  - uses: LiteLLM / OpenRouter (qwen3.8-27b) (call), SSH to 4 VPSes (read-only) (call)\n- **memory agent runner** `vpsmon:comp:agent-runner` [vpsmon/agent/runner.py]\n  - class: agent runner (memory agent) + repocopy watcher (on_commit) + status.loop background task; description: LLM-driven memory/mapping agent: staged builds, code-copy watching, stage tool calls (graph/ssh/prometheus). Token limits from config (masked). Started in main.py start_background() after se…\n  - uses: vpsmon.db (sqlite) (write), LiteLLM / OpenRouter (qwen3.8-27b) (call), Prometheus API (10.97.0.215:9090) (call), repo copy /var/lib/vpsmon/repo (read), SSH to 4 VPSes (read-only) (call)\n\n## Resources\n### config_file\n- **config.yaml** `vpsmon:comp:config` [/etc/vpsmon/config.yaml]\n  - includes: none - single file, no include mechanism; key_settings: access_mode: read_only; codebase_path: /srv/hotel; 4 VPSes (vps1 10.97.0.126, vps2 10.97.0.232, vps3 10.97.0.164, mon 10.97.0.215) ssh user monitor port 22; prometheus_url http://10.97.0.215:9090; llm openai/qwen/qwen3.8-27b via https…\n\n### database\n- **vpsmon.db (sqlite)** `vpsmon:res:db` [vpsmon/db.py]\n  - description: SQLite storage: graph store (graph/store.py), runs, investigations, users, settings, suggestions, changes, mcp tokens, cheatsheet. Init in db.init() at startup.; path: /var/lib/vpsmon/vpsmon.db; size_observed: 3.7MB at 2026-12-03\n\n### external_api\n- **Jev safety API (typesafe.ai)** `vpsmon:res:jev` [vpsmon/writeflow/jev.py]\n  - description: Jev safety model at api.typesafe.ai, model jev-latest; scores proposed commands/edits against thresholds (read_only_min 0.4, read_harmful_max 0.6, risky_max 0.4, outside_scope_max 0.4, code_changes_behavior_max 0.5, code_logs_sensitive_max 0.5); max_attempts 3, timeout 60s, check_all_re…\n- **LiteLLM / OpenRouter (qwen3.8-27b)** `vpsmon:res:llm` [vpsmon/llm.py]\n  - description: LLM via LiteLLM: model openai/qwen/qwen3.8-27b, base_url https://openrouter.ai/api/v1, providers Modal+River, allow_fallbacks false; LITELLM_LOCAL_MODEL_COST_MAP=True in unit env; token budget limits masked in config; location: vpsmon/llm.py\n- **Prometheus API (10.97.0.215:9090)** `vpsmon:res:prometheus` [vpsmon/prom.py]\n  - description: Prometheus queried at http://10.97.0.215:9090 for targets/series during investigations (config prometheus_url); location: vpsmon/prom.py\n- **SSH to 4 VPSes (read-only)** `vpsmon:res:ssh-targets` [vpsmon/ssh.py]\n  - access: read_only mode (config access_mode: read_only); ssh user monitor on 4 VPSes; codebase_path /srv/hotel; description: outgoing SSH to vps1/vps2/vps3/mon for read-only commands (allowlisted programs + Jev judgment for unknown ones); command_timeout_s 30; location: vpsmon/ssh.py, vpsmon/readallo…\n\n### file_store\n- **data dir /var/lib/vpsmon** `vpsmon:res:data_dir`\n  - contents: vpsmon.db (sqlite, ~3.7MB - graph/stage/suggestion storage), memory/ (service summaries + system.md), patches/ (suggested code log patches), repo/ (private git copy of the mapped codebase, 14 entries), known_hosts (ssh), secrets.enc (encrypted secrets, 2916B); path: /var/lib/vpsmon; permis…\n- **repo copy /var/lib/vpsmon/repo** `vpsmon:res:repocopy` [vpsmon/repocopy.py]\n  - description: Private git copy of the mapped codebase under /var/lib/vpsmon/repo (14 entries), watched for new commits (repocopy.start(on_commit)); quiet_minutes 5, max_file_size_kb 2048; codebase_path /srv/hotel on servers; location: vpsmon/repocopy.py\n\n### log_source\n- **journald (vpsmon.service)** `vpsmon:log:journald`\n  - command: journalctl -u vpsmon; description: uvicorn log_level=info + vpsmon logger INFO (logging.basicConfig in cli.py serve). App logs: unhandled errors (log.exception), sandbox self-test failures, interrupted changes warnings, SSH/LLM errors. Default journald storage, no file logs, no unit output …\n\n## Dependencies\n### framework\n- **FastAPI/uvicorn web app** `vpsmon:comp:web` [vpsmon/main.py]\n  - description: FastAPI + uvicorn web app: /api/* dashboard API (setup, auth, users, settings, vps, graph, summaries, log-suggestions, changes, runs, investigations, cheatsheet, alertmanager, mcp-tokens, repo), /mcp MCP server, / React SPA static. uvicorn.run in cli.py, log_level=info, proxy_headers, f…\n\n### library\n- **litellm / mcp** `vpsmon:dep:litellm` [/opt/vpsmon/venv/lib/python3.12/site-packages/vpsmon-0.1.0.dist-info/METADATA]\n  - description: LiteLLM 1.108.4 (pinned) for LLM calls; mcp 2.3.0 for the MCP server; litellm bundled model cost map used (LITELLM_LOCAL_MODEL_COST_MAP=True); version: litellm==1.108.4, mcp==2.3.0 (dist-info METADATA, verified on server)\n",
+ "nodes": [
+  {
+   "id": "vpsmon:comp:writeflow",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "component",
+   "kind": "client",
+   "name": "writeflow (Jev safety + patch apply)",
+   "summary": "",
+   "details": {
+    "description": "Write-flow (config/code log change suggestions): Jev safety checks against api.typesafe.ai (model jev-latest, thresholds in config), apply/undo/restore, patches stored in /var/lib/vpsmon/patches/",
+    "location": "vpsmon/writeflow/jev.py, apply.py, effects.py"
+   },
+   "source_file": "vpsmon/writeflow/jev.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:comp:mcp",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "component",
+   "kind": "middleware",
+   "name": "MCP server (/mcp)",
+   "summary": "",
+   "details": {
+    "description": "MCP (Model Context Protocol) server mounted at /mcp with BearerAuth (tokens managed via /api/mcp-tokens); returns 409 setup_required before setup done",
+    "location": "vpsmon/mcpserver.py; routing in vpsmon/main.py app()"
+   },
+   "source_file": "vpsmon/mcpserver.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:comp:sandbox",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "component",
+   "kind": "module",
+   "name": "bubblewrap script sandbox",
+   "summary": "",
+   "details": {
+    "description": "Bubblewrap-based sandbox for agent run_script (python/bash, repo read-only at /repo, no network, 60s); self-tested at startup (log.error SANDBOX BROKEN on failure); ProtectKernelTunables must stay off for --proc mounts",
+    "location": "vpsmon/sandbox.py"
+   },
+   "source_file": "vpsmon/sandbox.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:14+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:comp:inv-runner",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "component",
+   "kind": "service_class",
+   "name": "investigation runner",
+   "summary": "",
+   "details": {
+    "description": "Monitoring agent: investigation runs (intake, forums, playbooks, log analysis), max_parallel=1 from config, recovered/scheduled on restart",
+    "location": "vpsmon/monitor/runner.py + vpsmon/monitor/intake.py, playbooks/"
+   },
+   "source_file": "vpsmon/monitor/runner.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:comp:agent-runner",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "component",
+   "kind": "service_class",
+   "name": "memory agent runner",
+   "summary": "",
+   "details": {
+    "class": "agent runner (memory agent) + repocopy watcher (on_commit) + status.loop background task",
+    "description": "LLM-driven memory/mapping agent: staged builds, code-copy watching, stage tool calls (graph/ssh/prometheus). Token limits from config (masked). Started in main.py start_background() after setup done.",
+    "location": "vpsmon/agent/runner.py, vpsmon/repocopy.py, vpsmon/status.py"
+   },
+   "source_file": "vpsmon/agent/runner.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:comp:web",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "FastAPI/uvicorn web app",
+   "summary": "",
+   "details": {
+    "description": "FastAPI + uvicorn web app: /api/* dashboard API (setup, auth, users, settings, vps, graph, summaries, log-suggestions, changes, runs, investigations, cheatsheet, alertmanager, mcp-tokens, repo), /mcp MCP server, / React SPA static. uvicorn.run in cli.py, log_level=info, proxy_headers, forwarded_allow_ips=127.0.0.1.",
+    "version": "fastapi>=0.115,<1 (dist-info)"
+   },
+   "source_file": "vpsmon/main.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:21+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:dep:litellm",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "dependency",
+   "kind": "library",
+   "name": "litellm / mcp",
+   "summary": "",
+   "details": {
+    "description": "LiteLLM 1.108.4 (pinned) for LLM calls; mcp 2.3.0 for the MCP server; litellm bundled model cost map used (LITELLM_LOCAL_MODEL_COST_MAP=True)",
+    "version": "litellm==1.108.4, mcp==2.3.0 (dist-info METADATA, verified on server)"
+   },
+   "source_file": "/opt/vpsmon/venv/lib/python3.12/site-packages/vpsmon-0.1.0.dist-info/METADATA",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:21+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:route:POST /api/alertmanager",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "POST /api/alertmanager",
+   "summary": "",
+   "details": {
+    "handler": "POST /api/alertmanager (route in api/monitor_routes.py); token auth via /etc/prometheus/vpsmon-alert-token (credentials_file, masked)",
+    "note": "alertmanager default receiver 'vpsmon' sends all alerts here",
+    "verified": "/etc/prometheus/alertmanager.yml line 11"
+   },
+   "source_file": "vpsmon/api/monitor_routes.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:listener:8080",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "entry_point",
+   "kind": "listener",
+   "name": "vpsmon web/dashboard :8080",
+   "summary": "",
+   "details": {
+    "bind": "127.0.0.1:8080 (loopback, verified via ss -tlnp)",
+    "handler": "FastAPI app (vpsmon.web) - dashboard + API + MCP",
+    "port": 8080,
+    "verified": "LISTEN 127.0.0.1:8080 on mon"
+   },
+   "source_file": null,
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:14:34+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:comp:config",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "config.yaml",
+   "summary": "",
+   "details": {
+    "includes": "none - single file, no include mechanism",
+    "key_settings": "access_mode: read_only; codebase_path: /srv/hotel; 4 VPSes (vps1 10.97.0.126, vps2 10.97.0.232, vps3 10.97.0.164, mon 10.97.0.215) ssh user monitor port 22; prometheus_url http://10.97.0.215:9090; llm openai/qwen/qwen3.8-27b via https://openrouter.ai/api/v1 (allow_fallbacks false, providers Modal+River); jev enabled (api.typesafe.ai, model jev-latest, max_attempts 3, timeout 60s, check_all_reads false); repo quiet_minutes 5 max_file_size_kb 2048; ssh command_timeout_s 30; agent compaction_threshold 0.75 staged_builds true system_md_max_chars 6000 script_timeout_s 60; monitor max_parallel 1; server host 127.0.0.1 port 8080; token limits masked",
+    "path": "/etc/vpsmon/config.yaml",
+    "secrets_policy": "no secrets in yaml; encrypted in /var/lib/vpsmon/secrets.enc with /etc/vpsmon/master.key"
+   },
+   "source_file": "/etc/vpsmon/config.yaml",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:14:34+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:db",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "database",
+   "name": "vpsmon.db (sqlite)",
+   "summary": "",
+   "details": {
+    "description": "SQLite storage: graph store (graph/store.py), runs, investigations, users, settings, suggestions, changes, mcp tokens, cheatsheet. Init in db.init() at startup.",
+    "path": "/var/lib/vpsmon/vpsmon.db",
+    "size_observed": "3.7MB at 2026-12-03"
+   },
+   "source_file": "vpsmon/db.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:jev",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Jev safety API (typesafe.ai)",
+   "summary": "",
+   "details": {
+    "description": "Jev safety model at api.typesafe.ai, model jev-latest; scores proposed commands/edits against thresholds (read_only_min 0.4, read_harmful_max 0.6, risky_max 0.4, outside_scope_max 0.4, code_changes_behavior_max 0.5, code_logs_sensitive_max 0.5); max_attempts 3, timeout 60s, check_all_reads false",
+    "location": "vpsmon/writeflow/jev.py; config jev section"
+   },
+   "source_file": "vpsmon/writeflow/jev.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:llm",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "LiteLLM / OpenRouter (qwen3.8-27b)",
+   "summary": "",
+   "details": {
+    "description": "LLM via LiteLLM: model openai/qwen/qwen3.8-27b, base_url https://openrouter.ai/api/v1, providers Modal+River, allow_fallbacks false; LITELLM_LOCAL_MODEL_COST_MAP=True in unit env; token budget limits masked in config",
+    "location": "vpsmon/llm.py"
+   },
+   "source_file": "vpsmon/llm.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:prometheus",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Prometheus API (10.97.0.215:9090)",
+   "summary": "",
+   "details": {
+    "description": "Prometheus queried at http://10.97.0.215:9090 for targets/series during investigations (config prometheus_url)",
+    "location": "vpsmon/prom.py"
+   },
+   "source_file": "vpsmon/prom.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:ssh-targets",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "SSH to 4 VPSes (read-only)",
+   "summary": "",
+   "details": {
+    "access": "read_only mode (config access_mode: read_only); ssh user monitor on 4 VPSes; codebase_path /srv/hotel",
+    "description": "outgoing SSH to vps1/vps2/vps3/mon for read-only commands (allowlisted programs + Jev judgment for unknown ones); command_timeout_s 30",
+    "location": "vpsmon/ssh.py, vpsmon/readallow.py"
+   },
+   "source_file": "vpsmon/ssh.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:13+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:data_dir",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "file_store",
+   "name": "data dir /var/lib/vpsmon",
+   "summary": "",
+   "details": {
+    "contents": "vpsmon.db (sqlite, ~3.7MB - graph/stage/suggestion storage), memory/ (service summaries + system.md), patches/ (suggested code log patches), repo/ (private git copy of the mapped codebase, 14 entries), known_hosts (ssh), secrets.enc (encrypted secrets, 2916B)",
+    "path": "/var/lib/vpsmon",
+    "permissions": "drwx------ vpsmon:vpsmon"
+   },
+   "source_file": null,
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:14:34+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:res:repocopy",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "file_store",
+   "name": "repo copy /var/lib/vpsmon/repo",
+   "summary": "",
+   "details": {
+    "description": "Private git copy of the mapped codebase under /var/lib/vpsmon/repo (14 entries), watched for new commits (repocopy.start(on_commit)); quiet_minutes 5, max_file_size_kb 2048; codebase_path /srv/hotel on servers",
+    "location": "vpsmon/repocopy.py"
+   },
+   "source_file": "vpsmon/repocopy.py",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:14+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "vpsmon:log:journald",
+   "level": 2,
+   "service": "vpsmon",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald (vpsmon.service)",
+   "summary": "",
+   "details": {
+    "command": "journalctl -u vpsmon",
+    "description": "uvicorn log_level=info + vpsmon logger INFO (logging.basicConfig in cli.py serve). App logs: unhandled errors (log.exception), sandbox self-test failures, interrupted changes warnings, SSH/LLM errors. Default journald storage, no file logs, no unit output override.",
+    "format": "timestamp level name: message (basicConfig format)",
+    "note": "default for this version - checked cli.py (no log_level override; uvicorn default is info anyway)"
+   },
+   "source_file": null,
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:15:14+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 508,
+   "src": "svc:vpsmon",
+   "dst": "vpsmon:comp:web",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:15:24+00:00"
+  },
+  {
+   "id": 507,
+   "src": "svc:vpsmon",
+   "dst": "vpsmon:dep:litellm",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T01:15:24+00:00"
+  },
+  {
+   "id": 505,
+   "src": "svc:vpsmon",
+   "dst": "vpsmon:listener:8080",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T01:15:24+00:00"
+  },
+  {
+   "id": 509,
+   "src": "svc:vpsmon",
+   "dst": "vpsmon:comp:config",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T01:15:26+00:00"
+  },
+  {
+   "id": 510,
+   "src": "svc:vpsmon",
+   "dst": "vpsmon:res:data_dir",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T01:15:26+00:00"
+  },
+  {
+   "id": 496,
+   "src": "vpsmon:comp:agent-runner",
+   "dst": "vpsmon:res:db",
+   "type": "uses",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 497,
+   "src": "vpsmon:comp:agent-runner",
+   "dst": "vpsmon:res:llm",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 499,
+   "src": "vpsmon:comp:agent-runner",
+   "dst": "vpsmon:res:prometheus",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 500,
+   "src": "vpsmon:comp:agent-runner",
+   "dst": "vpsmon:res:repocopy",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 498,
+   "src": "vpsmon:comp:agent-runner",
+   "dst": "vpsmon:res:ssh-targets",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 501,
+   "src": "vpsmon:comp:inv-runner",
+   "dst": "vpsmon:res:llm",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 502,
+   "src": "vpsmon:comp:inv-runner",
+   "dst": "vpsmon:res:ssh-targets",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 503,
+   "src": "vpsmon:comp:writeflow",
+   "dst": "vpsmon:res:jev",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 504,
+   "src": "vpsmon:route:POST /api/alertmanager",
+   "dst": "vpsmon:res:db",
+   "type": "uses",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T01:15:21+00:00"
+  },
+  {
+   "id": 506,
+   "src": "svc:vpsmon",
+   "dst": "vpsmon:log:journald",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T01:15:24+00:00"
+  }
+ ],
+ "questions": null
+}

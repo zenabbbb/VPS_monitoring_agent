@@ -1,0 +1,816 @@
+{
+ "markdown": "# Service hotel user (Level 2)\n\ngRPC login/credential check: frontend sends username+password, returns bool correct. Backed by user-db.user loaded into memory at startup.\n\n- code_folder: cmd/user, services/user; deploy_path: /opt/hotel/current/bin/user (systemd unit hotel@user on vps2); entry_point: no (gRPC only); grpc_port: 8086; metrics_port: 9086; language: Go (gRPC); runs_on: vps2; config: /etc/hotel/config.json, /etc/hotel/user.env, /etc/systemd/system/hotel@.serv…\n\n## Entry points\n### backend_route\n- **User/CheckUser** `hotel-user:route:User/CheckUser` [services/user/server.go:90]: gRPC RPC: verifies username+password, returns {correct: bool}.\n  - method: POST /user.User/CheckUser; handler: Server.CheckUser (services/user/server.go:90); request: {username, password}; response: {correct: bool}; logic: sha256(request.password) then exact-match against in-memory map s.users[username]; returns false if username unknown. No per-request DB access.;…\n  - passes through: user.Server, obs.ServerInterceptor\n- **grpc health** `hotel-user:route:health` [obs/lifecycle.go:19]: Standard gRPC health service (obs.ServeGRPC); consul 5s GRPC check.\n  - method: POST /grpc.health.v1.Health/Check; handler: health.NewServer (obs/lifecycle.go ServeGRPC); serving_status: set to SERVING on start; shut down on SIGTERM before deregister; consul_check: GRPC every 5s, timeout 2s, deregister after 30m (registry/registry.go:90)\n  - passes through: obs.ServerInterceptor\n\n## Components\n### client\n- **registry.Client** `hotel-user:comp:registry-Client` [registry/registry.go:13]: Consul client: registers srv-user (GRPC check 5s) and deregisters on stop.\n  - file: registry/registry.go:13; role: register/srv-user with GRPC 5s check; deregister on stop; used_by: Server.Run / Shutdown\n  - uses: Consul agent (8500) (call)\n\n### middleware\n- **obs.ServerInterceptor** `hotel-user:comp:obs-ServerInterceptor` [obs/interceptors.go:40]: Shared gRPC interceptor: metrics + panic recovery + failure logging.\n  - coverage: covers all gRPC entry points (CheckUser, health); file: obs/interceptors.go:40; role: recovers panics, counts/times requests (grpc_server_requests_total, grpc_server_request_duration_seconds, requests_in_flight), logs failed requests\n  - uses: Jaeger agent (6831/udp) (call)\n\n### service_class\n- **user.Server** `hotel-user:comp:Server` [services/user/server.go:27]: The gRPC server: runs Run(), CheckUser, loadUsers; holds in-memory user map.\n  - class: Server; file: services/user/server.go:27; role: gRPC server: loads users into memory, registers srv-user in consul, serves CheckUser + health, graceful stop on SIGTERM\n  - uses: Consul agent (8500) (call), MongoDB user (27022) (call), user-db.user (write)\n\n## Resources\n### config_file\n- **config.json** `hotel-user:cfg:config.json` [cmd/user/main.go:24]: Main JSON config ($HOTEL_CONFIG=/etc/hotel/config.json); supplies UserPort/UserIP/UserMongoAddress/consul/jaeger.\n  - keys: UserPort, UserIP, UserMongoAddress, consulAddress, jaegerAddress; path: /etc/hotel/config.json; note: shared config; values unverified (root:hotel 640, no access). Per code: UserPort=8086, UserMongoAddress points to vps3:27022 (user-db)\n- **user.env** `hotel-user:cfg:user.env` [/etc/systemd/system/hotel@.service]: Per-service env file (EnvironmentFile=/etc/hotel/%i.env); sets LOG_LEVEL/GC/METRICS_PORT etc.\n  - env_vars: LOG_LEVEL, GC, MEMC_TIMEOUT, METRICS_PORT, JAEGER_SAMPLE_RATIO, TLS (per user.env, 80 bytes); note: values unverified (secret file, no access); path: /etc/hotel/user.env (EnvironmentFile in hotel@.service)\n\n### external_api\n- **Consul agent (8500)** `hotel-user:api:consul` [registry/registry.go:77]: Consul agent: service registration for srv-user.\n  - commands: agent service register/deregister; host: 127.0.0.1:8500 (consul on vps1, per config consulAddress); target_service: consul\n- **Jaeger agent (6831/udp)** `hotel-user:api:jaeger` [tracing/tracer.go]: Jaeger agent — trace spans over UDP (address from config jaegerAddress).\n  - commands: udp spans; host: config key jaegerAddress (value unverified; jaeger runs on mon:6831/udp); target_service: jaeger\n- **MongoDB user (27022)** `hotel-user:api:mongo-user` [cmd/user/db.go:39]: MongoDB user-db on vps3:27022 — only touched at startup (seed + load).\n  - commands: insert (seed), count, create index, find at startup; host: vps3:27022; target_service: mongodb (x8) — user instance; usage: startup connect + seed (cmd/user/db.go); startup full Find (server.go:109)\n\n### log_source\n- **journald hotel@user** `hotel-user:log:journal` [obs/metrics.go:88]: All logs via zerolog -> stdout -> journald (unit hotel@user).\n  - command: journalctl -u hotel@user; format: zerolog console (RFC3339 timestamp, svc=user, caller) to stdout -> journald; level: LOG_LEVEL from /etc/hotel/user.env (default info per tune/setting.go); records: startup config/db/consul/jaeger init; request failures via obs.ServerInterceptor (method+code…\n\n### setting\n- **GC** `hotel-user:setting:GC` [tune/setting.go:22]: Go GC percent (default 100).\n  - default: 100; location: tune/setting.go:22 setGCPercent; env GC; effect: runtime debug.SetGCPercent\n- **JAEGER_SAMPLE_RATIO** `hotel-user:setting:JAEGER_SAMPLE_RATIO` [tracing/tracer.go:19]: Jaeger sampling ratio (default 0.01).\n  - default: 0.01; location: tracing/tracer.go:19; env JAEGER_SAMPLE_RATIO; effect: jaeger span sampling ratio\n- **LOG_LEVEL** `hotel-user:setting:LOG_LEVEL` [tune/setting.go:32]: zerolog level (ERROR/WARNING/INFO/TRACE/DEBUG); default info.\n  - default: info; location: tune/setting.go:32 setLogLevel; env LOG_LEVEL (user.env); effect: zerolog global level; obs levelHook counts messages at/above this level\n- **METRICS_PORT** `hotel-user:setting:METRICS_PORT` [obs/metrics.go:92]: Prometheus /metrics listener port (9086 in prod).\n  - default: none (no metrics listener); location: obs/metrics.go:92; env METRICS_PORT (user.env; =9086 per L1/prometheus target); effect: starts /metrics HTTP listener on the port\n- **TLS** `hotel-user:setting:TLS` [tls/options.go:56]: Optional gRPC TLS (may be off in prod).\n  - default: off; location: tls/options.go:56 checkTLS; env TLS; effect: adds grpc TLS ServerOption if enabled\n\n### table\n- **user-db.user** `hotel-user:table:user-db.user` [cmd/user/db.go:49]: MongoDB collection holding test user credentials (username, sha256 password); loaded into memory at startup.\n  - fields: username, password (sha256 hex); host: vps3:27022; index: username (ascending, created by SeedOnce); reads: loadUsers (services/user/server.go:109) at startup only; writes: initializeDatabase + obs.SeedOnce (cmd/user/db.go:19, obs/seed.go:15) — inserts 501 Cornell_0..500 docs when collection…\n\n## Dependencies\n### library\n- **github.com/grpc-ecosystem/grpc-opentracing** `hotel-user:dep:grpc-opentracing` [go.mod:8]: otgrpc.OpenTracingServerInterceptor — injects tracing into every RPC.\n  - declared: v0.0.0-20180507213350; role: grpc-opentracing server interceptor (tracing first in chain); running: unverified\n- **github.com/hashicorp/consul/api** `hotel-user:dep:consul-api` [go.mod:10]: Consul client API (registry.Client).\n  - declared: v1.26.1; role: consul agent service register/deregister; running: unverified\n- **github.com/opentracing/opentracing-go** `hotel-user:dep:opentracing` [go.mod:13]: OpenTracing interface (used by otgrpc).\n  - declared: v1.2.0; role: opentracing abstraction (otgrpc interceptor); running: unverified\n- **github.com/prometheus/client_golang** `hotel-user:dep:prometheus` [go.mod:14]: Prometheus client (obs metrics).\n  - declared: v1.17.0; role: prometheus metrics client (/metrics on METRICS_PORT); running: unverified\n- **github.com/rs/zerolog** `hotel-user:dep:zerolog` [go.mod:15]: zerolog — all log output.\n  - declared: v1.31.0; role: structured logging (zerolog -> stdout/journald); running: unverified\n- **github.com/uber/jaeger-client-go** `hotel-user:dep:jaeger` [go.mod:16]: Jaeger client (tracing.Init).\n  - declared: v2.30.0+incompatible; role: jaeger tracer (spans -> agent UDP); running: unverified\n- **go.mongodb.org/mongo-driver** `hotel-user:dep:mongo-driver` [go.mod:17]: MongoDB driver — the only data-store access (startup seed + load).\n  - declared: v1.12.2; role: MongoDB driver (user-db connect/seed/find); running: unverified\n- **google.golang.org/grpc** `hotel-user:dep:grpc` [go.mod:19]: gRPC framework (server, keepalive, health).\n  - declared: v1.56.3; role: gRPC server framework; running: unverified\n",
+ "nodes": [
+  {
+   "id": "hotel-user:comp:registry-Client",
+   "level": 2,
+   "service": "hotel user",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client",
+   "summary": "Consul client: registers srv-user (GRPC check 5s) and deregisters on stop.",
+   "details": {
+    "file": "registry/registry.go:13",
+    "role": "register/srv-user with GRPC 5s check; deregister on stop",
+    "used_by": "Server.Run / Shutdown"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:comp:obs-ServerInterceptor",
+   "level": 2,
+   "service": "hotel user",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs.ServerInterceptor",
+   "summary": "Shared gRPC interceptor: metrics + panic recovery + failure logging.",
+   "details": {
+    "coverage": "covers all gRPC entry points (CheckUser, health)",
+    "file": "obs/interceptors.go:40",
+    "role": "recovers panics, counts/times requests (grpc_server_requests_total, grpc_server_request_duration_seconds, requests_in_flight), logs failed requests"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:comp:Server",
+   "level": 2,
+   "service": "hotel user",
+   "type": "component",
+   "kind": "service_class",
+   "name": "user.Server",
+   "summary": "The gRPC server: runs Run(), CheckUser, loadUsers; holds in-memory user map.",
+   "details": {
+    "class": "Server",
+    "file": "services/user/server.go:27",
+    "role": "gRPC server: loads users into memory, registers srv-user in consul, serves CheckUser + health, graceful stop on SIGTERM"
+   },
+   "source_file": "services/user/server.go",
+   "source_line": 27,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:grpc-opentracing",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/grpc-ecosystem/grpc-opentracing",
+   "summary": "otgrpc.OpenTracingServerInterceptor — injects tracing into every RPC.",
+   "details": {
+    "declared": "v0.0.0-20180507213350",
+    "role": "grpc-opentracing server interceptor (tracing first in chain)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 8,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:consul-api",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hashicorp/consul/api",
+   "summary": "Consul client API (registry.Client).",
+   "details": {
+    "declared": "v1.26.1",
+    "role": "consul agent service register/deregister",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:opentracing",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/opentracing/opentracing-go",
+   "summary": "OpenTracing interface (used by otgrpc).",
+   "details": {
+    "declared": "v1.2.0",
+    "role": "opentracing abstraction (otgrpc interceptor)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:prometheus",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/prometheus/client_golang",
+   "summary": "Prometheus client (obs metrics).",
+   "details": {
+    "declared": "v1.17.0",
+    "role": "prometheus metrics client (/metrics on METRICS_PORT)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:zerolog",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "zerolog — all log output.",
+   "details": {
+    "declared": "v1.31.0",
+    "role": "structured logging (zerolog -> stdout/journald)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:jaeger",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/uber/jaeger-client-go",
+   "summary": "Jaeger client (tracing.Init).",
+   "details": {
+    "declared": "v2.30.0+incompatible",
+    "role": "jaeger tracer (spans -> agent UDP)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver — the only data-store access (startup seed + load).",
+   "details": {
+    "declared": "v1.12.2",
+    "role": "MongoDB driver (user-db connect/seed/find)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:dep:grpc",
+   "level": 2,
+   "service": "hotel user",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework (server, keepalive, health).",
+   "details": {
+    "declared": "v1.56.3",
+    "role": "gRPC server framework",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:54+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:route:User/CheckUser",
+   "level": 2,
+   "service": "hotel user",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "User/CheckUser",
+   "summary": "gRPC RPC: verifies username+password, returns {correct: bool}.",
+   "details": {
+    "method": "POST /user.User/CheckUser",
+    "handler": "Server.CheckUser (services/user/server.go:90)",
+    "request": "{username, password}",
+    "response": "{correct: bool}",
+    "logic": "sha256(request.password) then exact-match against in-memory map s.users[username]; returns false if username unknown. No per-request DB access.",
+    "called_by": "hotel frontend userCli() as login gate for /user /review /restaurants /museums /cinema /reservation (via consul name srv-user)",
+    "evidence": "prometheus series shows method /user.User/CheckUser"
+   },
+   "source_file": "services/user/server.go",
+   "source_line": 90,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:10:55+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:route:health",
+   "level": 2,
+   "service": "hotel user",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "grpc health",
+   "summary": "Standard gRPC health service (obs.ServeGRPC); consul 5s GRPC check.",
+   "details": {
+    "method": "POST /grpc.health.v1.Health/Check",
+    "handler": "health.NewServer (obs/lifecycle.go ServeGRPC)",
+    "serving_status": "set to SERVING on start; shut down on SIGTERM before deregister",
+    "consul_check": "GRPC every 5s, timeout 2s, deregister after 30m (registry/registry.go:90)"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:10:55+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:cfg:config.json",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "config.json",
+   "summary": "Main JSON config ($HOTEL_CONFIG=/etc/hotel/config.json); supplies UserPort/UserIP/UserMongoAddress/consul/jaeger.",
+   "details": {
+    "keys": "UserPort, UserIP, UserMongoAddress, consulAddress, jaegerAddress",
+    "path": "/etc/hotel/config.json",
+    "note": "shared config; values unverified (root:hotel 640, no access). Per code: UserPort=8086, UserMongoAddress points to vps3:27022 (user-db)"
+   },
+   "source_file": "cmd/user/main.go",
+   "source_line": 24,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:cfg:user.env",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "user.env",
+   "summary": "Per-service env file (EnvironmentFile=/etc/hotel/%i.env); sets LOG_LEVEL/GC/METRICS_PORT etc.",
+   "details": {
+    "env_vars": "LOG_LEVEL, GC, MEMC_TIMEOUT, METRICS_PORT, JAEGER_SAMPLE_RATIO, TLS (per user.env, 80 bytes)",
+    "note": "values unverified (secret file, no access)",
+    "path": "/etc/hotel/user.env (EnvironmentFile in hotel@.service)"
+   },
+   "source_file": "/etc/systemd/system/hotel@.service",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:api:consul",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Consul agent (8500)",
+   "summary": "Consul agent: service registration for srv-user.",
+   "details": {
+    "commands": "agent service register/deregister",
+    "host": "127.0.0.1:8500 (consul on vps1, per config consulAddress)",
+    "target_service": "consul"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 77,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:api:jaeger",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Jaeger agent (6831/udp)",
+   "summary": "Jaeger agent — trace spans over UDP (address from config jaegerAddress).",
+   "details": {
+    "commands": "udp spans",
+    "host": "config key jaegerAddress (value unverified; jaeger runs on mon:6831/udp)",
+    "target_service": "jaeger"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:27+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:api:mongo-user",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "MongoDB user (27022)",
+   "summary": "MongoDB user-db on vps3:27022 — only touched at startup (seed + load).",
+   "details": {
+    "commands": "insert (seed), count, create index, find at startup",
+    "host": "vps3:27022",
+    "target_service": "mongodb (x8) — user instance",
+    "usage": "startup connect + seed (cmd/user/db.go); startup full Find (server.go:109)"
+   },
+   "source_file": "cmd/user/db.go",
+   "source_line": 39,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:log:journal",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald hotel@user",
+   "summary": "All logs via zerolog -> stdout -> journald (unit hotel@user).",
+   "details": {
+    "command": "journalctl -u hotel@user",
+    "format": "zerolog console (RFC3339 timestamp, svc=user, caller) to stdout -> journald",
+    "level": "LOG_LEVEL from /etc/hotel/user.env (default info per tune/setting.go)",
+    "records": "startup config/db/consul/jaeger init; request failures via obs.ServerInterceptor (method+code); login path only at Trace (not visible at default INFO); NO login business metric (obs.Business not incremented in user)",
+    "type": "default (shared obs setup)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:13:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:setting:GC",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "GC",
+   "summary": "Go GC percent (default 100).",
+   "details": {
+    "default": 100,
+    "location": "tune/setting.go:22 setGCPercent; env GC",
+    "effect": "runtime debug.SetGCPercent"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 22,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:setting:JAEGER_SAMPLE_RATIO",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "JAEGER_SAMPLE_RATIO",
+   "summary": "Jaeger sampling ratio (default 0.01).",
+   "details": {
+    "default": "0.01",
+    "location": "tracing/tracer.go:19; env JAEGER_SAMPLE_RATIO",
+    "effect": "jaeger span sampling ratio"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:setting:LOG_LEVEL",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "LOG_LEVEL",
+   "summary": "zerolog level (ERROR/WARNING/INFO/TRACE/DEBUG); default info.",
+   "details": {
+    "default": "info",
+    "location": "tune/setting.go:32 setLogLevel; env LOG_LEVEL (user.env)",
+    "effect": "zerolog global level; obs levelHook counts messages at/above this level"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 32,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:setting:METRICS_PORT",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "METRICS_PORT",
+   "summary": "Prometheus /metrics listener port (9086 in prod).",
+   "details": {
+    "default": "none (no metrics listener)",
+    "location": "obs/metrics.go:92; env METRICS_PORT (user.env; =9086 per L1/prometheus target)",
+    "effect": "starts /metrics HTTP listener on the port"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 92,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:setting:TLS",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "setting",
+   "name": "TLS",
+   "summary": "Optional gRPC TLS (may be off in prod).",
+   "details": {
+    "default": "off",
+    "location": "tls/options.go:56 checkTLS; env TLS",
+    "effect": "adds grpc TLS ServerOption if enabled"
+   },
+   "source_file": "tls/options.go",
+   "source_line": 56,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:42+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-user:table:user-db.user",
+   "level": 2,
+   "service": "hotel user",
+   "type": "resource",
+   "kind": "table",
+   "name": "user-db.user",
+   "summary": "MongoDB collection holding test user credentials (username, sha256 password); loaded into memory at startup.",
+   "details": {
+    "fields": "username, password (sha256 hex)",
+    "host": "vps3:27022",
+    "index": "username (ascending, created by SeedOnce)",
+    "reads": "loadUsers (services/user/server.go:109) at startup only",
+    "writes": "initializeDatabase + obs.SeedOnce (cmd/user/db.go:19, obs/seed.go:15) — inserts 501 Cornell_0..500 docs when collection is empty",
+    "db": "user-db",
+    "collection": "user"
+   },
+   "source_file": "cmd/user/db.go",
+   "source_line": 49,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:11:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 357,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 358,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:comp:obs-ServerInterceptor",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 359,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:comp:registry-Client",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 366,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 364,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 369,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:grpc-opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 367,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:jaeger",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 363,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 368,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 370,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:prometheus",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 365,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 360,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:route:User/CheckUser",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 361,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:route:health",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 362,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:table:user-db.user",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:13+00:00"
+  },
+  {
+   "id": 378,
+   "src": "hotel-user:route:User/CheckUser",
+   "dst": "hotel-user:comp:Server",
+   "type": "passes_through",
+   "details": {
+    "handler": "Server.CheckUser (server.go:90); handler is a method on Server"
+   },
+   "updated_at": "2026-12-03T11:12:27+00:00"
+  },
+  {
+   "id": 371,
+   "src": "hotel-user:route:User/CheckUser",
+   "dst": "hotel-user:comp:obs-ServerInterceptor",
+   "type": "passes_through",
+   "details": {
+    "note": "tracing otgrpc interceptor first, then obs.ServerInterceptor (metrics/panic/failure logging)"
+   },
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 372,
+   "src": "hotel-user:route:health",
+   "dst": "hotel-user:comp:obs-ServerInterceptor",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 376,
+   "src": "hotel-user:comp:Server",
+   "dst": "hotel-user:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "obs.ServeGRPC wires deregister on SIGTERM"
+   },
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 374,
+   "src": "hotel-user:comp:Server",
+   "dst": "hotel-user:api:mongo-user",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "startup connect + seed; startup Find (loadUsers); no per-request mongo"
+   },
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 373,
+   "src": "hotel-user:comp:Server",
+   "dst": "hotel-user:table:user-db.user",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "function": "initializeDatabase + obs.SeedOnce (db.go:19) — 501 docs if empty, index on username"
+   },
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 377,
+   "src": "hotel-user:comp:obs-ServerInterceptor",
+   "dst": "hotel-user:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "otel spans via jaeger reporter (udp 6831)"
+   },
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 375,
+   "src": "hotel-user:comp:registry-Client",
+   "dst": "hotel-user:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "register srv-user at start; deregister on stop"
+   },
+   "updated_at": "2026-12-03T11:12:22+00:00"
+  },
+  {
+   "id": 379,
+   "src": "svc:hotel-user",
+   "dst": "hotel-user:log:journal",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T11:13:04+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "7 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "8 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

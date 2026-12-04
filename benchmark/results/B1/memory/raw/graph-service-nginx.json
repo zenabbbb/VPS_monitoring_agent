@@ -1,0 +1,386 @@
+{
+ "markdown": "# Service nginx (Level 2)\n\nnginx 1.24.0 reverse proxy on vps1 :80, sole public entry; proxies / to frontend :5000 (keepalive 32), /partner/ to 127.0.0.1:9300 (no listener on vps1 — dead); loopback :8080 stub_status; custom hotel access format with rt/urt/us.\n\n- code_folder: none (third-party); config: /etc/nginx/nginx.conf + /etc/nginx/sites-enabled/hotel (conf.d empty; sites-available/default not enabled; modules-enabled empty); deploy_path: /etc/nginx, /var/log/nginx; logs: [\"/var/log/nginx/hotel_access.log (CUSTOM hotel format: rt/urt/us — request_time,…\n\n## Entry points\n### listener\n- **127.0.0.1:8080 (stub_status)** `nginx:listener:8080` [/etc/nginx/sites-enabled/hotel:32]: Loopback-only stub_status endpoint for nginx-prometheus-exporter (access log off)\n  - evidence: ss -tlnp vps1: 127.0.0.1:8080 LISTEN; sites-enabled/hotel:32 'listen 127.0.0.1:8080'; access_log off; location /nginx_status { stub_status; } (line 34); purpose: scraped by nginx-prometheus-exporter --nginx.scrape-uri=http://127.0.0.1:8080/nginx_status (proc:nginx-exporter)\n- **:80 default_server** `nginx:listener:80` [/etc/nginx/sites-enabled/hotel:10]: Sole public entry point (0.0.0.0:80, server_name _): frontend traffic + hotel-traffic (mon) + blackbox probes all arrive here\n  - evidence: ss -tlnp vps1: 0.0.0.0:80 LISTEN; sites-enabled/hotel:10 'listen 80 default_server'\n  - passes through: location /partner/, location /\n\n## Components\n### route_rule\n- **location /** `nginx:route:root` [/etc/nginx/sites-enabled/hotel:20]: Catches everything (except /partner/): proxies to upstream hotel_frontend (frontend 127.0.0.1:5000) over http/1.1 keepalive\n  - config: proxy_pass http://hotel_frontend; proxy_http_version 1.1; Connection \"\" (keepalive); Host $host; X-Forwarded-For $proxy_add_x_forwarded_for; proxy_connect_timeout 3s; proxy_read_timeout 30s; evidence: sites-enabled/hotel:20-28; forwards_to: upstream hotel_frontend (127.0.0.1:5000) — recorded…\n- **location /nginx_status** `nginx:route:nginx_status` [/etc/nginx/sites-enabled/hotel:34]: stub_status metrics endpoint on loopback :8080\n  - config: location /nginx_status { stub_status; }; evidence: sites-enabled/hotel:34; purpose: metrics for nginx-prometheus-exporter; loopback only\n- **location /partner/** `nginx:route:partner` [/etc/nginx/sites-enabled/hotel:15]: Proxies /partner/* to 127.0.0.1:9300 — no listener observed on vps1, route is dead (502 expected)\n  - config: proxy_pass http://127.0.0.1:9300; proxy_connect_timeout 2s; (no read/send timeout set → 60s defaults); evidence: sites-enabled/hotel:15-18; inherits: access_log hotel_access.log (hotel format) from vhost; unverified: no listener on 127.0.0.1:9300 on vps1 (ss -tlnp, 2026-12-03) — requests sho…\n\n### upstream\n- **hotel_frontend** `nginx:upstream:hotel_frontend` [/etc/nginx/sites-enabled/hotel:4]: Upstream pool for frontend: single server 127.0.0.1:5000, keepalive 32 (http/1.1 keepalive used by location /)\n  - evidence: sites-enabled/hotel:4-7: upstream hotel_frontend { server 127.0.0.1:5000; keepalive 32; }; keepalive: 32; server: 127.0.0.1:5000 (live listener verified on vps1; serves frontend)\n\n## Resources\n### config_file\n- **nginx.conf (main)** `nginx:file:nginx.conf` [/etc/nginx/nginx.conf]: Main config; includes conf.d/*.conf (empty) and sites-enabled/* (hotel)\n  - path: /etc/nginx/nginx.conf; sets: user www-data; worker_processes auto; pid /run/nginx.pid; error_log /var/log/nginx/error.log (no level → build default error, --error-log-path=stderr overridden by config); access_log /var/log/nginx/access.log (default combined, but file stays 0 bytes — hotel vhost…\n- **sites-enabled/hotel** `nginx:file:hotel` [/etc/nginx/sites-enabled/hotel]: Hotel site: custom hotel log format, upstream hotel_frontend (127.0.0.1:5000), :80 default_server, /partner/ proxy, stub_status :8080\n  - content: log_format hotel '$remote_addr [$time_iso8601] \"$request\" $status $body_bytes_sent rt=$request_time urt=$upstream_response_time us=$upstream_status ua=\"$http_user_agent\"'; upstream hotel_frontend { server 127.0.0.1:5000; keepalive 32; }; server :80 default_server (hotel_access.log + hotel f…\n\n### log_source\n- **global error log** `nginx:log:error` [/etc/nginx/nginx.conf]: /var/log/nginx/error.log — global error log, default level, stays empty (vhost overrides)\n  - level: error (nginx.conf line, no level → built-in default 'error' for this version); non_default: no — distro default path; effectively unused (0 bytes) because the hotel vhost sets its own error_log; observed: 0 bytes since 2026-12-02 17:28 (ls /var/log/nginx)\n- **hotel access log** `nginx:log:hotel_access` [/etc/nginx/sites-enabled/hotel:12]: /var/log/nginx/hotel_access.log — custom format with request_time/upstream_response_time/upstream_status for the :80 vhost\n  - format: CUSTOM 'hotel' format (hotel vhost line 1-2): $remote_addr [$time_iso8601] \"$request\" $status $body_bytes_sent rt=$request_time urt=$upstream_response_time us=$upstream_status ua=\"$http_user_agent\"; non_default: yes — adds request time, upstream response time and upstream status (default com…\n- **hotel error log** `nginx:log:hotel_error` [/etc/nginx/sites-enabled/hotel:13]: /var/log/nginx/hotel_error.log — vhost error log at warn level\n  - level: warn (non-default — nginx.conf default error_log level is 'error'; vhost line 13 sets warn); non_default: yes — dedicated vhost error log at warn level captures proxy connect failures and upstream errors (e.g. /partner/ 502s); observed: 235 KB and actively written (ls /var/log/nginx, 2026-12-…\n\n### setting\n- **core settings (non-default)** `nginx:setting:core` [/etc/nginx/nginx.conf]: worker_processes auto, worker_connections 768, gzip on, ssl_protocols TLSv1-1.3, upstream keepalive 32, proxy_read_timeout 30s\n  - evidence: nginx -V build flags; config lines: ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3 (nginx.conf), gzip on (nginx.conf), worker_processes auto, worker_connections 768 (nginx.conf events), proxy_read_timeout 30s + proxy_connect_timeout 2s/3s + keepalive 32 + proxy_http_version 1.1 (hotel vhost);…\n\n## Dependencies\n### extension\n- **modules-enabled (empty)** `nginx:ext:modules-enabled` [/etc/nginx/modules-enabled]: No extra dynamic modules loaded; only standard compiled-in modules (gzip, ssl, stub_status, stream)\n  - evidence: nginx -V build flags (with-http_stub_status_module, with-http_gzip_static_module, with-http_ssl_module, with-stream, ...); /etc/nginx/modules-enabled/ is EMPTY (ls -la) — no distro dynamic module .conf files, so only compiled-in modules are active; note: no third-party modules (no naxsi/mo…\n- **stub_status module** `nginx:ext:stub_status`: stub_status compiled in and used by the 127.0.0.1:8080 /nginx_status endpoint (feeds nginx-prometheus-exporter)\n  - evidence: nginx -V on vps1; with-http_stub_status_module in build; enabled_by: modules-enabled/*.conf include (empty dir — no extra distro modules loaded); compiled in\n\n### library\n- **nginx-core** `nginx:dep:nginx-core`: nginx 1.24.0 (Ubuntu 24.04 package) — core server + http/stream modules\n  - evidence: nginx 1.24.0-2ubuntu7.21 (Ubuntu 24.04.5); dpkg -l vps1; version: 1.24.0-2ubuntu7.21\n",
+ "nodes": [
+  {
+   "id": "nginx:route:root",
+   "level": 2,
+   "service": "nginx",
+   "type": "component",
+   "kind": "route_rule",
+   "name": "location /",
+   "summary": "Catches everything (except /partner/): proxies to upstream hotel_frontend (frontend 127.0.0.1:5000) over http/1.1 keepalive",
+   "details": {
+    "config": "proxy_pass http://hotel_frontend; proxy_http_version 1.1; Connection \"\" (keepalive); Host $host; X-Forwarded-For $proxy_add_x_forwarded_for; proxy_connect_timeout 3s; proxy_read_timeout 30s",
+    "evidence": "sites-enabled/hotel:20-28",
+    "forwards_to": "upstream hotel_frontend (127.0.0.1:5000) — recorded in details because no component->component edge type exists",
+    "fronts": "frontend routes /, /hotels, /recommendations, /user, /review, /restaurants, /museums, /cinema, /reservation, /healthz — nginx does no path filtering"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 20,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:07:18+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:route:nginx_status",
+   "level": 2,
+   "service": "nginx",
+   "type": "component",
+   "kind": "route_rule",
+   "name": "location /nginx_status",
+   "summary": "stub_status metrics endpoint on loopback :8080",
+   "details": {
+    "config": "location /nginx_status { stub_status; }",
+    "evidence": "sites-enabled/hotel:34",
+    "purpose": "metrics for nginx-prometheus-exporter; loopback only"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:route:partner",
+   "level": 2,
+   "service": "nginx",
+   "type": "component",
+   "kind": "route_rule",
+   "name": "location /partner/",
+   "summary": "Proxies /partner/* to 127.0.0.1:9300 — no listener observed on vps1, route is dead (502 expected)",
+   "details": {
+    "config": "proxy_pass http://127.0.0.1:9300; proxy_connect_timeout 2s; (no read/send timeout set → 60s defaults)",
+    "evidence": "sites-enabled/hotel:15-18",
+    "inherits": "access_log hotel_access.log (hotel format) from vhost",
+    "unverified": "no listener on 127.0.0.1:9300 on vps1 (ss -tlnp, 2026-12-03) — requests should return 502; intended target possibly hotel-traffic (runs on mon, METRICS_PORT=9300); live status of blackbox probe partner-availability could not be queried (no instant-query tool)",
+    "upstream": "127.0.0.1:9300 (no live listener on vps1)"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:upstream:hotel_frontend",
+   "level": 2,
+   "service": "nginx",
+   "type": "component",
+   "kind": "upstream",
+   "name": "hotel_frontend",
+   "summary": "Upstream pool for frontend: single server 127.0.0.1:5000, keepalive 32 (http/1.1 keepalive used by location /)",
+   "details": {
+    "evidence": "sites-enabled/hotel:4-7: upstream hotel_frontend { server 127.0.0.1:5000; keepalive 32; }",
+    "keepalive": "32",
+    "server": "127.0.0.1:5000 (live listener verified on vps1; serves frontend)"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 4,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:ext:modules-enabled",
+   "level": 2,
+   "service": "nginx",
+   "type": "dependency",
+   "kind": "extension",
+   "name": "modules-enabled (empty)",
+   "summary": "No extra dynamic modules loaded; only standard compiled-in modules (gzip, ssl, stub_status, stream)",
+   "details": {
+    "evidence": "nginx -V build flags (with-http_stub_status_module, with-http_gzip_static_module, with-http_ssl_module, with-stream, ...); /etc/nginx/modules-enabled/ is EMPTY (ls -la) — no distro dynamic module .conf files, so only compiled-in modules are active",
+    "note": "no third-party modules (no naxsi/modsecurity/limit-req-module etc.)"
+   },
+   "source_file": "/etc/nginx/modules-enabled",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:ext:stub_status",
+   "level": 2,
+   "service": "nginx",
+   "type": "dependency",
+   "kind": "extension",
+   "name": "stub_status module",
+   "summary": "stub_status compiled in and used by the 127.0.0.1:8080 /nginx_status endpoint (feeds nginx-prometheus-exporter)",
+   "details": {
+    "evidence": "nginx -V on vps1; with-http_stub_status_module in build",
+    "enabled_by": "modules-enabled/*.conf include (empty dir — no extra distro modules loaded); compiled in"
+   },
+   "source_file": null,
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:dep:nginx-core",
+   "level": 2,
+   "service": "nginx",
+   "type": "dependency",
+   "kind": "library",
+   "name": "nginx-core",
+   "summary": "nginx 1.24.0 (Ubuntu 24.04 package) — core server + http/stream modules",
+   "details": {
+    "evidence": "nginx 1.24.0-2ubuntu7.21 (Ubuntu 24.04.5); dpkg -l vps1",
+    "version": "1.24.0-2ubuntu7.21"
+   },
+   "source_file": null,
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:listener:8080",
+   "level": 2,
+   "service": "nginx",
+   "type": "entry_point",
+   "kind": "listener",
+   "name": "127.0.0.1:8080 (stub_status)",
+   "summary": "Loopback-only stub_status endpoint for nginx-prometheus-exporter (access log off)",
+   "details": {
+    "evidence": "ss -tlnp vps1: 127.0.0.1:8080 LISTEN; sites-enabled/hotel:32 'listen 127.0.0.1:8080'; access_log off; location /nginx_status { stub_status; } (line 34)",
+    "purpose": "scraped by nginx-prometheus-exporter --nginx.scrape-uri=http://127.0.0.1:8080/nginx_status (proc:nginx-exporter)"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 32,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:listener:80",
+   "level": 2,
+   "service": "nginx",
+   "type": "entry_point",
+   "kind": "listener",
+   "name": ":80 default_server",
+   "summary": "Sole public entry point (0.0.0.0:80, server_name _): frontend traffic + hotel-traffic (mon) + blackbox probes all arrive here",
+   "details": {
+    "evidence": "ss -tlnp vps1: 0.0.0.0:80 LISTEN; sites-enabled/hotel:10 'listen 80 default_server'"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:file:nginx.conf",
+   "level": 2,
+   "service": "nginx",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "nginx.conf (main)",
+   "summary": "Main config; includes conf.d/*.conf (empty) and sites-enabled/* (hotel)",
+   "details": {
+    "path": "/etc/nginx/nginx.conf",
+    "sets": "user www-data; worker_processes auto; pid /run/nginx.pid; error_log /var/log/nginx/error.log (no level → build default error, --error-log-path=stderr overridden by config); access_log /var/log/nginx/access.log (default combined, but file stays 0 bytes — hotel vhost is default_server and logs to hotel_access.log); gzip on; include conf.d/*.conf (empty) + sites-enabled/* (hotel)"
+   },
+   "source_file": "/etc/nginx/nginx.conf",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:file:hotel",
+   "level": 2,
+   "service": "nginx",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "sites-enabled/hotel",
+   "summary": "Hotel site: custom hotel log format, upstream hotel_frontend (127.0.0.1:5000), :80 default_server, /partner/ proxy, stub_status :8080",
+   "details": {
+    "content": "log_format hotel '$remote_addr [$time_iso8601] \"$request\" $status $body_bytes_sent rt=$request_time urt=$upstream_response_time us=$upstream_status ua=\"$http_user_agent\"'; upstream hotel_frontend { server 127.0.0.1:5000; keepalive 32; }; server :80 default_server (hotel_access.log + hotel format, hotel_error.log warn; /partner/ → 127.0.0.1:9300; / → hotel_frontend, http 1.1 keepalive, proxy_read_timeout 30s); server 127.0.0.1:8080 (access_log off, stub_status /nginx_status)",
+    "evidence": "read in full on vps1 (35 lines, 2026-12-02 22:03); sites-available/default not enabled"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:log:error",
+   "level": 2,
+   "service": "nginx",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "global error log",
+   "summary": "/var/log/nginx/error.log — global error log, default level, stays empty (vhost overrides)",
+   "details": {
+    "level": "error (nginx.conf line, no level → built-in default 'error' for this version)",
+    "non_default": "no — distro default path; effectively unused (0 bytes) because the hotel vhost sets its own error_log",
+    "observed": "0 bytes since 2026-12-02 17:28 (ls /var/log/nginx)"
+   },
+   "source_file": "/etc/nginx/nginx.conf",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:58+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:log:hotel_access",
+   "level": 2,
+   "service": "nginx",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "hotel access log",
+   "summary": "/var/log/nginx/hotel_access.log — custom format with request_time/upstream_response_time/upstream_status for the :80 vhost",
+   "details": {
+    "format": "CUSTOM 'hotel' format (hotel vhost line 1-2): $remote_addr [$time_iso8601] \"$request\" $status $body_bytes_sent rt=$request_time urt=$upstream_response_time us=$upstream_status ua=\"$http_user_agent\"",
+    "non_default": "yes — adds request time, upstream response time and upstream status (default combined lacks all three)",
+    "observed": "52 MB and actively written (ls /var/log/nginx, 2026-12-03); rotated by /etc/logrotate.d/nginx (daily, rotate 14, compress, create 0640 www-data:adm)",
+    "note": "query strings are logged verbatim — frontend sends credentials in URL query on 6 routes (see frontend stage notes), so this log contains them unmasked"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 12,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:48+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:log:hotel_error",
+   "level": 2,
+   "service": "nginx",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "hotel error log",
+   "summary": "/var/log/nginx/hotel_error.log — vhost error log at warn level",
+   "details": {
+    "level": "warn (non-default — nginx.conf default error_log level is 'error'; vhost line 13 sets warn)",
+    "non_default": "yes — dedicated vhost error log at warn level captures proxy connect failures and upstream errors (e.g. /partner/ 502s)",
+    "observed": "235 KB and actively written (ls /var/log/nginx, 2026-12-03); rotated by /etc/logrotate.d/nginx (daily, rotate 14, compress, create 0640 www-data adm)"
+   },
+   "source_file": "/etc/nginx/sites-enabled/hotel",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:58+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "nginx:setting:core",
+   "level": 2,
+   "service": "nginx",
+   "type": "resource",
+   "kind": "setting",
+   "name": "core settings (non-default)",
+   "summary": "worker_processes auto, worker_connections 768, gzip on, ssl_protocols TLSv1-1.3, upstream keepalive 32, proxy_read_timeout 30s",
+   "details": {
+    "evidence": "nginx -V build flags; config lines: ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3 (nginx.conf), gzip on (nginx.conf), worker_processes auto, worker_connections 768 (nginx.conf events), proxy_read_timeout 30s + proxy_connect_timeout 2s/3s + keepalive 32 + proxy_http_version 1.1 (hotel vhost)",
+    "file": "/etc/nginx/nginx.conf + /etc/nginx/sites-enabled/hotel",
+    "non_default": [
+     "worker_processes auto (nginx.conf), keepalive 32 upstream pool, 30s/2s proxy timeouts, TLSv1/1.1 still allowed (weak; no vhost uses TLS today)"
+    ]
+   },
+   "source_file": "/etc/nginx/nginx.conf",
+   "source_line": null,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T01:06:15+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 455,
+   "src": "nginx:listener:80",
+   "dst": "nginx:route:partner",
+   "type": "passes_through",
+   "details": {
+    "evidence": "vhost line 15 location /partner/"
+   },
+   "updated_at": "2026-12-03T01:06:58+00:00"
+  },
+  {
+   "id": 454,
+   "src": "nginx:listener:80",
+   "dst": "nginx:route:root",
+   "type": "passes_through",
+   "details": {
+    "evidence": "vhost line 10 'listen 80 default_server', location / is the only matching route for non-/partner/ paths"
+   },
+   "updated_at": "2026-12-03T01:06:58+00:00"
+  },
+  {
+   "id": 459,
+   "src": "svc:nginx",
+   "dst": "nginx:log:error",
+   "type": "writes_to",
+   "details": {
+    "evidence": "nginx.conf error_log /var/log/nginx/error.log (default level)"
+   },
+   "updated_at": "2026-12-03T01:07:18+00:00"
+  },
+  {
+   "id": 457,
+   "src": "svc:nginx",
+   "dst": "nginx:log:hotel_access",
+   "type": "writes_to",
+   "details": {
+    "evidence": "vhost access_log /var/log/nginx/hotel_access.log hotel (line 12)"
+   },
+   "updated_at": "2026-12-03T01:07:18+00:00"
+  },
+  {
+   "id": 458,
+   "src": "svc:nginx",
+   "dst": "nginx:log:hotel_error",
+   "type": "writes_to",
+   "details": {
+    "evidence": "vhost error_log /var/log/nginx/hotel_error.log warn (line 13)"
+   },
+   "updated_at": "2026-12-03T01:07:18+00:00"
+  }
+ ],
+ "questions": null
+}

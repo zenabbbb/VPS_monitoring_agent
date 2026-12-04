@@ -1,0 +1,1043 @@
+{
+ "markdown": "# Service hotel reservation (Level 2)\n\ngRPC booking/availability service (leaf: mongo + memcached + consul + jaeger only)\n\n- code_folder: cmd/reservation; config: /etc/hotel/config.json (ReservePort, ReserveIP, ReserveMongoAddress, ReserveMemcAddress, consulAddress, jaegerAddress), /etc/hotel/reservation.env (LOG_LEVEL, GC, MEMC_TIMEOUT, METRICS_PORT, optional TLS/JAEGER_SAMPLE_RATIO — values unverified, root-only); deplo…\n\n## Entry points\n### backend_route\n- **Reservation/CheckAvailability** `hotel-reservation:route:Reservation/CheckAvailability` [services/reservation/server.go:224]: gRPC RPC that checks which of a list of hotels still have rooms; uses GetMulti on memcached for capacity + per-day counts, mongo Find for misses, concurrent goroutines.\n  - method: CheckAvailability; full_method: /reservation.Reservation/CheckAvailability; handler: Server.CheckAvailability; protocol: gRPC; only_caller: hotel frontend /hotels (frontend searchHandler, server.go:270); note: Read-only: never writes to the reservation collection. GetMulti on hotelId_cap key…\n  - passes through: Server, obs.ServerInterceptor + otgrpc\n  - uses: memcached reserve (read), Memcached reserve (call), MongoDB reservation (call), reservation-db.number (read), reservation-db.reservation (read)\n- **Reservation/MakeReservation** `hotel-reservation:route:Reservation/MakeReservation` [services/reservation/server.go:93]: gRPC RPC that books a reservation for one hotel over a date range; per-day memcached-then-mongo count check, then InsertOne per day.\n  - method: MakeReservation; full_method: /reservation.Reservation/MakeReservation; handler: Server.MakeReservation; protocol: gRPC; only_caller: hotel frontend /reservation (frontend reservationHandler, server.go:688); note: Only uses req.HotelId[0]; checks count+RoomNumber <= hotel_cap per day, return…\n  - passes through: Server, obs.ServerInterceptor + otgrpc\n  - uses: memcached reserve (read), Memcached reserve (call), MongoDB reservation (call), reservation-db.number (read), reservation-db.reservation (write)\n- **gRPC health** `hotel-reservation:route:health` [obs/lifecycle.go:19]: Standard grpc_health_v1 health service on port 8087, used by Consul's 5s health check.\n  - protocol: gRPC; handler: google.golang.org/grpc/health via obs.ServeGRPC; port: 8087; note: Marks SERVING at startup, NOT_SERVING on SIGTERM before graceful stop (5s max).\n\n## Components\n### client\n- **registry.Client** `hotel-reservation:comp:registry` [registry/registry.go:1]: Consul client: register/deregister the service (name srv-reservation) and drive health checks.\n  - functions: Register (vps1:8500, name srv-reservation, ip, port), Deregister on shutdown; note: Used for service discovery; Consul also runs the 5s health check against the gRPC health endpoint.; source: services/reservation/server.go:78,84 + registry/registry.go\n  - uses: Consul (call)\n\n### middleware\n- **obs.ServerInterceptor + otgrpc** `hotel-reservation:comp:ServerInterceptor` [obs/interceptors.go:40]: Shared gRPC unary interceptor chain: OpenTracing spans first, then metrics/panic-recovery/failure-logging.\n  - covers: all gRPC methods; functions: grpc.ChainUnaryInterceptor(otgrpc.OpenTracingServerInterceptor(tracer), obs.ServerInterceptor); note: ServerInterceptor recovers panics, counts/times requests, logs failed ones (code + method). otgrpc adds OpenTracing/Jaeger spans per RPC.; source: services/reser…\n  - uses: Jaeger (call)\n\n### module\n- **initializeDatabase** `hotel-reservation:comp:initializeDatabase` [cmd/reservation/db.go:26]: Builds the mongo client from ReserveMongoAddress and seeds reservation-db once (reservation + number collections) with test data.\n  - functions: mongo.Connect (ReserveMongoAddress), client.Database(\"reservation-db\"), SeedOnce on reservation (hotelId+inDate+outDate) and number (hotelId) collections; note: Runs at startup; seeds one reservation doc + 80 hotel room-count docs only when empty.; source: cmd/reservation/db.go:26-85\n  - uses: reservation-db.number (write), reservation-db.reservation (write)\n\n### service_class\n- **Server** `hotel-reservation:comp:Server` [services/reservation/server.go:30]: gRPC server struct: consul registration, interceptor chain, optional TLS, graceful shutdown.\n  - class: reservation.Server; role: gRPC server; registers in Consul, builds interceptor chain (otgrpc then obs.ServerInterceptor), optional TLS, serves on :Port, graceful shutdown on SIGTERM (obs.ServeGRPC).; source: services/reservation/server.go:30-85\n\n## Resources\n### cache\n- **memcached reserve** `hotel-reservation:cache:reserve` [services/reservation/server.go:121]: Memcached (vps2:11213) cache for per-night booked counts and per-hotel capacity, cache-aside pattern.\n  - cache: memcached-reserve vps2:11213 (memcached@reserve, 128 MB); key_patterns: [\"<hotelId>_<inDate>_<outDate> = int booked-count for that night\", \"<hotelId>_cap = int hotel room capacity\"]; functions: read+write: MakeReservation Get/Set server.go:122,158,175,189; read+write: CheckAvailability GetMul…\n\n### external_api\n- **Consul** `hotel-reservation:ext:consul` [cmd/reservation/main.go:61]: Consul agent for service registration/health (vps1:8500).\n  - env_var: consulAddress (/etc/hotel/config.json); host: vps1:8500; port: 8500; protocol: http; note: Register/Deregister service srv-reservation; drives Consul health checks against gRPC :8087.; retries: n/a\n- **Jaeger** `hotel-reservation:ext:jaeger` [cmd/reservation/main.go:54]: Jaeger agent (UDP 6831) for distributed tracing.\n  - env_var: jaegerAddress (/etc/hotel/config.json); host: mon:6831; port: 6831/udp; protocol: thrift-compact udp (jaeger reporter); note: Spans from otgrpc server interceptor + manual spans in CheckAvailability.; sample_ratio: JAEGER_SAMPLE_RATIO env (value unverified)\n- **Memcached reserve** `hotel-reservation:ext:memc` [cmd/reservation/main.go:41]: Memcached client to memcached-reserve (vps2:11213).\n  - env_var: ReserveMemcAddress (/etc/hotel/config.json); host: vps2:11213; port: 11213; protocol: memcached text; note: Cache-aside for per-night counts and capacity.; timeout: MEMC_TIMEOUT env (default 2s) + MaxIdleConns 512\n- **MongoDB reservation** `hotel-reservation:ext:mongo` [cmd/reservation/main.go:36]: MongoDB connection to mongod@reservation (vps3:27021) for reservation-db.\n  - env_var: ReserveMongoAddress (/etc/hotel/config.json); host: vps3:27021; port: 27021; protocol: mongo wire; note: Reads reservation + number collections, writes reservation. Auth via connection URI (password masked in config).; timeout: none set (driver default)\n\n### log_source\n- **journald (hotel@reservation)** `hotel-reservation:log:journal` [obs/metrics.go:88]: zerolog stdout captured by journald; read with journalctl -u hotel@reservation.\n  - format: zerolog console (RFC3339 timestamp, caller, svc=reservation), stdout -> journald; command: journalctl -u hotel@reservation; records: startup, config read, DB/memc init, consul register, per-request failures (code+method via interceptor), business panics, trace-level cache hit/miss lines (onl…\n\n### setting\n- **/etc/hotel/config.json** `hotel-reservation:setting:config.json` [cmd/reservation/main.go:23]: Main config file (HOTEL_CONFIG) supplying Reserve* keys, consul and jaeger addresses.\n  - keys_used: [\"ReservePort (8087)\", \"ReserveIP (bind address, may be empty)\", \"ReserveMongoAddress (vps3:27021, auth URI)\", \"ReserveMemcAddress (vps2:11213)\", \"consulAddress (vps1:8500)\", \"jaegerAddress (mon:6831)\"]; note: Read by cmd/reservation/main.go as map[string]string. File is root-only (0640 r…\n- **/etc/hotel/reservation.env** `hotel-reservation:setting:reservation.env` [tune/setting.go:1]: Per-service env file (LOG_LEVEL, GC, MEMC_TIMEOUT, METRICS_PORT, optional TLS/JAEGER_SAMPLE_RATIO).\n  - env_vars: [\"HOTEL_CONFIG=/etc/hotel/config.json\", \"LOG_LEVEL (default info)\", \"GC (default 100)\", \"MEMC_TIMEOUT (default 2s)\", \"METRICS_PORT (9087; no listener if unset)\", \"JAEGER_SAMPLE_RATIO (value unverified)\", \"TLS env (may enable TLS; unverified)\"]; note: EnvironmentFile /etc/hotel/reservation.…\n\n### table\n- **reservation-db.number** `hotel-reservation:table:number` [services/reservation/server.go:425]: Collection with per-hotel room capacity (numberOfRoom); read to compare against booked counts.\n  - database: reservation-db; mongo_instance: mongod@reservation vps3:27021; columns: [\"hotelId\", \"numberOfRoom\"]; indexes: [\"{hotelId:1} (created by SeedOnce)\"]; functions: seed: cmd/reservation/db.go:74 (SeedOnce, 80 hotel room counts); read: MakeReservation numCollection.FindOne server.go:168, CheckA…\n- **reservation-db.reservation** `hotel-reservation:table:reservation` [services/reservation/server.go:417]: Collection holding one reservation document per night; read on availability checks, written on booking.\n  - database: reservation-db; mongo_instance: mongod@reservation vps3:27021; columns: [\"hotelId\", \"customerName\", \"inDate\", \"outDate\", \"number\"]; indexes: [\"{hotelId:1,inDate:1,outDate:1} (created by SeedOnce)\"]; functions: seed: cmd/reservation/db.go:69 (SeedOnce); read: MakeReservation resCollection.F…\n\n## Dependencies\n### library\n- **go.mongodb.org/mongo-driver** `hotel-reservation:dep:mongo-driver` [go.mod:17]: MongoDB driver.\n  - declared: v1.12.2 (go.mod); note: Connects to reservation-db on vps3:27021; event.CommandMonitor in obs adds mongo_op_duration_seconds metrics.\n- **gomemcache** `hotel-reservation:dep:gomemcache` [go.mod:6]: Memcached client (bradfitz/gomemcache).\n  - functions: NewMemCClient2 (client from ReserveMemcAddress, split on comma), GetMemCTimeout (MEMC_TIMEOUT env, default 2s), MaxIdleConns 512, panic early if servers list invalid\n- **google.golang.org/grpc** `hotel-reservation:dep:grpc` [go.mod:19]: gRPC framework for the server.\n  - declared: v1.56.3 (go.mod); note: Serves gRPC on :8087; keepalive server params 120s, PermitWithoutStream. No client conns in this service.\n- **google/uuid** `hotel-reservation:dep:uuid` [go.mod:7]: UUID for Consul registration id.\n  - declared: v1.4.0 (go.mod); note: uuid.New() in Server.Run for the Consul registration ID.\n- **grpc-ecosystem/grpc-opentracing** `hotel-reservation:dep:grpc-opentracing` [go.mod:8]: OpenTracing gRPC interceptor for tracing.\n  - declared: v0.0.0-20180507213350-8e809c8a8645 (go.mod); note: otgrpc.OpenTracingServerInterceptor wraps every gRPC method with an OpenTracing span (feeds Jaeger).\n- **hashicorp/consul/api** `hotel-reservation:dep:consul-api` [go.mod:10]: Consul API client.\n  - declared: v1.26.1 (go.mod; replace hashicorp/consul v1.15.7); note: registry.Client registers srv-reservation on vps1:8500 with TTL health check.\n- **opentracing/opentracing-go** `hotel-reservation:dep:opentracing` [go.mod:13]: OpenTracing API.\n  - declared: v1.2.0 (go.mod); note: opentracing-go global tracer set in Server.Run; manual spans in CheckAvailability.\n- **prometheus/client_golang** `hotel-reservation:dep:prometheus` [go.mod:14]: Prometheus client for the /metrics endpoint.\n  - declared: v1.17.0 (go.mod); note: obs.Init serves /metrics on METRICS_PORT (9087); promauto registers grpc/http/cache/mongo/business metrics. Business counter: hotel_business_events_total{service=reservation, event=make_reservation, result=booked|no_rooms}.\n- **rs/zerolog** `hotel-reservation:dep:zerolog` [go.mod:15]: Structured logging to stdout (journald).\n  - declared: v1.31.0 (go.mod); note: zerolog ConsoleWriter to stdout (RFC3339, NoColor), with svc tag and level hook counting app_log_messages_total. LOG_LEVEL controls global level.\n- **uber/jaeger-client-go** `hotel-reservation:dep:jaeger-client` [go.mod:16]: Jaeger client (OpenTracing implementation).\n  - declared: v2.30.0+incompatible (go.mod); note: tracing.Init (tracing/tracer.go) builds a jaeger reporter to jaegerAddress (6831/udp).\n",
+ "nodes": [
+  {
+   "id": "hotel-reservation:comp:registry",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client",
+   "summary": "Consul client: register/deregister the service (name srv-reservation) and drive health checks.",
+   "details": {
+    "functions": "Register (vps1:8500, name srv-reservation, ip, port), Deregister on shutdown",
+    "note": "Used for service discovery; Consul also runs the 5s health check against the gRPC health endpoint.",
+    "source": "services/reservation/server.go:78,84 + registry/registry.go"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:13+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:comp:ServerInterceptor",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs.ServerInterceptor + otgrpc",
+   "summary": "Shared gRPC unary interceptor chain: OpenTracing spans first, then metrics/panic-recovery/failure-logging.",
+   "details": {
+    "covers": "all gRPC methods",
+    "functions": "grpc.ChainUnaryInterceptor(otgrpc.OpenTracingServerInterceptor(tracer), obs.ServerInterceptor)",
+    "note": "ServerInterceptor recovers panics, counts/times requests, logs failed ones (code + method). otgrpc adds OpenTracing/Jaeger spans per RPC.",
+    "source": "services/reservation/server.go:53-61 + obs/interceptors.go:40"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:13+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:comp:initializeDatabase",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "component",
+   "kind": "module",
+   "name": "initializeDatabase",
+   "summary": "Builds the mongo client from ReserveMongoAddress and seeds reservation-db once (reservation + number collections) with test data.",
+   "details": {
+    "functions": "mongo.Connect (ReserveMongoAddress), client.Database(\"reservation-db\"), SeedOnce on reservation (hotelId+inDate+outDate) and number (hotelId) collections",
+    "note": "Runs at startup; seeds one reservation doc + 80 hotel room-count docs only when empty.",
+    "source": "cmd/reservation/db.go:26-85"
+   },
+   "source_file": "cmd/reservation/db.go",
+   "source_line": 26,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:13+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:comp:Server",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "component",
+   "kind": "service_class",
+   "name": "Server",
+   "summary": "gRPC server struct: consul registration, interceptor chain, optional TLS, graceful shutdown.",
+   "details": {
+    "class": "reservation.Server",
+    "role": "gRPC server; registers in Consul, builds interceptor chain (otgrpc then obs.ServerInterceptor), optional TLS, serves on :Port, graceful shutdown on SIGTERM (obs.ServeGRPC).",
+    "source": "services/reservation/server.go:30-85"
+   },
+   "source_file": "services/reservation/server.go",
+   "source_line": 30,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:13+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver.",
+   "details": {
+    "declared": "v1.12.2 (go.mod)",
+    "note": "Connects to reservation-db on vps3:27021; event.CommandMonitor in obs adds mongo_op_duration_seconds metrics."
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:41+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:gomemcache",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "gomemcache",
+   "summary": "Memcached client (bradfitz/gomemcache).",
+   "details": {
+    "functions": "NewMemCClient2 (client from ReserveMemcAddress, split on comma), GetMemCTimeout (MEMC_TIMEOUT env, default 2s), MaxIdleConns 512, panic early if servers list invalid"
+   },
+   "source_file": "go.mod",
+   "source_line": 6,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:grpc",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework for the server.",
+   "details": {
+    "declared": "v1.56.3 (go.mod)",
+    "note": "Serves gRPC on :8087; keepalive server params 120s, PermitWithoutStream. No client conns in this service."
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:41+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:uuid",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google/uuid",
+   "summary": "UUID for Consul registration id.",
+   "details": {
+    "declared": "v1.4.0 (go.mod)",
+    "note": "uuid.New() in Server.Run for the Consul registration ID."
+   },
+   "source_file": "go.mod",
+   "source_line": 7,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:51+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:grpc-opentracing",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "grpc-ecosystem/grpc-opentracing",
+   "summary": "OpenTracing gRPC interceptor for tracing.",
+   "details": {
+    "declared": "v0.0.0-20180507213350-8e809c8a8645 (go.mod)",
+    "note": "otgrpc.OpenTracingServerInterceptor wraps every gRPC method with an OpenTracing span (feeds Jaeger)."
+   },
+   "source_file": "go.mod",
+   "source_line": 8,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:consul-api",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "hashicorp/consul/api",
+   "summary": "Consul API client.",
+   "details": {
+    "declared": "v1.26.1 (go.mod; replace hashicorp/consul v1.15.7)",
+    "note": "registry.Client registers srv-reservation on vps1:8500 with TTL health check."
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:41+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:opentracing",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "opentracing/opentracing-go",
+   "summary": "OpenTracing API.",
+   "details": {
+    "declared": "v1.2.0 (go.mod)",
+    "note": "opentracing-go global tracer set in Server.Run; manual spans in CheckAvailability."
+   },
+   "source_file": "go.mod",
+   "source_line": 13,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:prometheus",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "prometheus/client_golang",
+   "summary": "Prometheus client for the /metrics endpoint.",
+   "details": {
+    "declared": "v1.17.0 (go.mod)",
+    "note": "obs.Init serves /metrics on METRICS_PORT (9087); promauto registers grpc/http/cache/mongo/business metrics. Business counter: hotel_business_events_total{service=reservation, event=make_reservation, result=booked|no_rooms}."
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:zerolog",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "rs/zerolog",
+   "summary": "Structured logging to stdout (journald).",
+   "details": {
+    "declared": "v1.31.0 (go.mod)",
+    "note": "zerolog ConsoleWriter to stdout (RFC3339, NoColor), with svc tag and level hook counting app_log_messages_total. LOG_LEVEL controls global level."
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:47+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:dep:jaeger-client",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "uber/jaeger-client-go",
+   "summary": "Jaeger client (OpenTracing implementation).",
+   "details": {
+    "declared": "v2.30.0+incompatible (go.mod)",
+    "note": "tracing.Init (tracing/tracer.go) builds a jaeger reporter to jaegerAddress (6831/udp)."
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:41+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:route:Reservation/CheckAvailability",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Reservation/CheckAvailability",
+   "summary": "gRPC RPC that checks which of a list of hotels still have rooms; uses GetMulti on memcached for capacity + per-day counts, mongo Find for misses, concurrent goroutines.",
+   "details": {
+    "method": "CheckAvailability",
+    "full_method": "/reservation.Reservation/CheckAvailability",
+    "handler": "Server.CheckAvailability",
+    "protocol": "gRPC",
+    "only_caller": "hotel frontend /hotels (frontend searchHandler, server.go:270)",
+    "note": "Read-only: never writes to the reservation collection. GetMulti on hotelId_cap keys and per-day count keys; on cache miss does numCollection.Find and resCollection.Find. Returns the subset of hotelIds with availability."
+   },
+   "source_file": "services/reservation/server.go",
+   "source_line": 224,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:05+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:route:Reservation/MakeReservation",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Reservation/MakeReservation",
+   "summary": "gRPC RPC that books a reservation for one hotel over a date range; per-day memcached-then-mongo count check, then InsertOne per day.",
+   "details": {
+    "method": "MakeReservation",
+    "full_method": "/reservation.Reservation/MakeReservation",
+    "handler": "Server.MakeReservation",
+    "protocol": "gRPC",
+    "only_caller": "hotel frontend /reservation (frontend reservationHandler, server.go:688)",
+    "note": "Only uses req.HotelId[0]; checks count+RoomNumber <= hotel_cap per day, returns empty HotelId (no rooms) or inserts one reservation doc per night."
+   },
+   "source_file": "services/reservation/server.go",
+   "source_line": 93,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:05+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:route:health",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "gRPC health",
+   "summary": "Standard grpc_health_v1 health service on port 8087, used by Consul's 5s health check.",
+   "details": {
+    "protocol": "gRPC",
+    "handler": "google.golang.org/grpc/health via obs.ServeGRPC",
+    "port": 8087,
+    "note": "Marks SERVING at startup, NOT_SERVING on SIGTERM before graceful stop (5s max)."
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:05+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:cache:reserve",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "cache",
+   "name": "memcached reserve",
+   "summary": "Memcached (vps2:11213) cache for per-night booked counts and per-hotel capacity, cache-aside pattern.",
+   "details": {
+    "cache": "memcached-reserve vps2:11213 (memcached@reserve, 128 MB)",
+    "key_patterns": [
+     "<hotelId>_<inDate>_<outDate> = int booked-count for that night",
+     "<hotelId>_cap = int hotel room capacity"
+    ],
+    "functions": "read+write: MakeReservation Get/Set server.go:122,158,175,189; read+write: CheckAvailability GetMulti/Set server.go:240,286,322,389",
+    "note": "Cache-aside for per-night booked counts and capacity. No TTL set on any key (memcached Set without Expiration) — values persist until evicted by LRU; a stale count can overstate availability. MakeReservation writes counts back after a successful check; CheckAvailability only fills misses."
+   },
+   "source_file": "services/reservation/server.go",
+   "source_line": 121,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:ext:consul",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Consul",
+   "summary": "Consul agent for service registration/health (vps1:8500).",
+   "details": {
+    "env_var": "consulAddress (/etc/hotel/config.json)",
+    "host": "vps1:8500",
+    "port": 8500,
+    "protocol": "http",
+    "note": "Register/Deregister service srv-reservation; drives Consul health checks against gRPC :8087.",
+    "retries": "n/a"
+   },
+   "source_file": "cmd/reservation/main.go",
+   "source_line": 61,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:28+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:ext:jaeger",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Jaeger",
+   "summary": "Jaeger agent (UDP 6831) for distributed tracing.",
+   "details": {
+    "env_var": "jaegerAddress (/etc/hotel/config.json)",
+    "host": "mon:6831",
+    "port": "6831/udp",
+    "protocol": "thrift-compact udp (jaeger reporter)",
+    "note": "Spans from otgrpc server interceptor + manual spans in CheckAvailability.",
+    "sample_ratio": "JAEGER_SAMPLE_RATIO env (value unverified)"
+   },
+   "source_file": "cmd/reservation/main.go",
+   "source_line": 54,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:28+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:ext:memc",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Memcached reserve",
+   "summary": "Memcached client to memcached-reserve (vps2:11213).",
+   "details": {
+    "env_var": "ReserveMemcAddress (/etc/hotel/config.json)",
+    "host": "vps2:11213",
+    "port": 11213,
+    "protocol": "memcached text",
+    "note": "Cache-aside for per-night counts and capacity.",
+    "timeout": "MEMC_TIMEOUT env (default 2s) + MaxIdleConns 512"
+   },
+   "source_file": "cmd/reservation/main.go",
+   "source_line": 41,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:28+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:ext:mongo",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "MongoDB reservation",
+   "summary": "MongoDB connection to mongod@reservation (vps3:27021) for reservation-db.",
+   "details": {
+    "env_var": "ReserveMongoAddress (/etc/hotel/config.json)",
+    "host": "vps3:27021",
+    "port": 27021,
+    "protocol": "mongo wire",
+    "note": "Reads reservation + number collections, writes reservation. Auth via connection URI (password masked in config).",
+    "timeout": "none set (driver default)"
+   },
+   "source_file": "cmd/reservation/main.go",
+   "source_line": 36,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:28+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:log:journal",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald (hotel@reservation)",
+   "summary": "zerolog stdout captured by journald; read with journalctl -u hotel@reservation.",
+   "details": {
+    "format": "zerolog console (RFC3339 timestamp, caller, svc=reservation), stdout -> journald",
+    "command": "journalctl -u hotel@reservation",
+    "records": "startup, config read, DB/memc init, consul register, per-request failures (code+method via interceptor), business panics, trace-level cache hit/miss lines (only when LOG_LEVEL=trace)",
+    "log_level_default": "info (LOG_LEVEL env; file value unverified)",
+    "custom": "default for these services (journald stdout); no custom file"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:51+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:setting:config.json",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "/etc/hotel/config.json",
+   "summary": "Main config file (HOTEL_CONFIG) supplying Reserve* keys, consul and jaeger addresses.",
+   "details": {
+    "keys_used": [
+     "ReservePort (8087)",
+     "ReserveIP (bind address, may be empty)",
+     "ReserveMongoAddress (vps3:27021, auth URI)",
+     "ReserveMemcAddress (vps2:11213)",
+     "consulAddress (vps1:8500)",
+     "jaegerAddress (mon:6831)"
+    ],
+    "note": "Read by cmd/reservation/main.go as map[string]string. File is root-only (0640 root:hotel); reservation service runs as user hotel and cannot read it directly except via the hotel group? Actually file is root:hotel group-readable but service User=hotel — group read not set, so the systemd unit passes it via HOTEL_CONFIG and the process reads it as hotel; verified live values masked/permission-denied to monitor. Code defaults recorded from repo config.json.",
+    "path": "/etc/hotel/config.json",
+    "set_by": "HOTEL_CONFIG env in hotel@.service"
+   },
+   "source_file": "cmd/reservation/main.go",
+   "source_line": 23,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:setting:reservation.env",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "/etc/hotel/reservation.env",
+   "summary": "Per-service env file (LOG_LEVEL, GC, MEMC_TIMEOUT, METRICS_PORT, optional TLS/JAEGER_SAMPLE_RATIO).",
+   "details": {
+    "env_vars": [
+     "HOTEL_CONFIG=/etc/hotel/config.json",
+     "LOG_LEVEL (default info)",
+     "GC (default 100)",
+     "MEMC_TIMEOUT (default 2s)",
+     "METRICS_PORT (9087; no listener if unset)",
+     "JAEGER_SAMPLE_RATIO (value unverified)",
+     "TLS env (may enable TLS; unverified)"
+    ],
+    "note": "EnvironmentFile /etc/hotel/reservation.env (80 bytes, root-only, values unverified/refused).",
+    "path": "/etc/hotel/reservation.env",
+    "set_by": "EnvironmentFile in hotel@.service"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:table:number",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "table",
+   "name": "reservation-db.number",
+   "summary": "Collection with per-hotel room capacity (numberOfRoom); read to compare against booked counts.",
+   "details": {
+    "database": "reservation-db",
+    "mongo_instance": "mongod@reservation vps3:27021",
+    "columns": [
+     "hotelId",
+     "numberOfRoom"
+    ],
+    "indexes": [
+     "{hotelId:1} (created by SeedOnce)"
+    ],
+    "functions": "seed: cmd/reservation/db.go:74 (SeedOnce, 80 hotel room counts); read: MakeReservation numCollection.FindOne server.go:168, CheckAvailability numCollection.Find server.go:271",
+    "note": "Read-only at request time: hotel capacity (numberOfRoom) per hotel. Never written after startup seed."
+   },
+   "source_file": "services/reservation/server.go",
+   "source_line": 425,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-reservation:table:reservation",
+   "level": 2,
+   "service": "hotel reservation",
+   "type": "resource",
+   "kind": "table",
+   "name": "reservation-db.reservation",
+   "summary": "Collection holding one reservation document per night; read on availability checks, written on booking.",
+   "details": {
+    "database": "reservation-db",
+    "mongo_instance": "mongod@reservation vps3:27021",
+    "columns": [
+     "hotelId",
+     "customerName",
+     "inDate",
+     "outDate",
+     "number"
+    ],
+    "indexes": [
+     "{hotelId:1,inDate:1,outDate:1} (created by SeedOnce)"
+    ],
+    "functions": "seed: cmd/reservation/db.go:69 (SeedOnce); read: MakeReservation resCollection.Find server.go:136, CheckAvailability resCollection.Find server.go:369; write: MakeReservation resCollection.InsertOne server.go:201",
+    "path": "order",
+    "note": "One doc per night; the on-checkout-path table. MakeReservation inserts; CheckAvailability only reads. The hotel report job also reads this collection (full scan) but belongs to the hotel report service."
+   },
+   "source_file": "services/reservation/server.go",
+   "source_line": 417,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T11:01:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 277,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 278,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:comp:ServerInterceptor",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 280,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:comp:initializeDatabase",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 279,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 308,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 307,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:gomemcache",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 305,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 311,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:grpc-opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 309,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 306,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 310,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:opentracing",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 313,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:prometheus",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 314,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:uuid",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 312,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 275,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:route:Reservation/CheckAvailability",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 274,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:route:Reservation/MakeReservation",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 276,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:route:health",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:03+00:00"
+  },
+  {
+   "id": 317,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:cache:reserve",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 316,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:table:number",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 315,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:table:reservation",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  },
+  {
+   "id": 282,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:08+00:00"
+  },
+  {
+   "id": 284,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:comp:ServerInterceptor",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:08+00:00"
+  },
+  {
+   "id": 281,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:08+00:00"
+  },
+  {
+   "id": 283,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:comp:ServerInterceptor",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:08+00:00"
+  },
+  {
+   "id": 298,
+   "src": "hotel-reservation:comp:ServerInterceptor",
+   "dst": "hotel-reservation:ext:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "jaeger reporter, spans from otgrpc interceptor + manual spans"
+   },
+   "updated_at": "2026-12-03T11:02:27+00:00"
+  },
+  {
+   "id": 292,
+   "src": "hotel-reservation:comp:initializeDatabase",
+   "dst": "hotel-reservation:table:number",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "note": "SeedOnce: inserts 80 hotel capacity docs when empty, creates index"
+   },
+   "updated_at": "2026-12-03T11:02:18+00:00"
+  },
+  {
+   "id": 291,
+   "src": "hotel-reservation:comp:initializeDatabase",
+   "dst": "hotel-reservation:table:reservation",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "note": "SeedOnce: inserts docs only when collection empty, creates index"
+   },
+   "updated_at": "2026-12-03T11:02:18+00:00"
+  },
+  {
+   "id": 297,
+   "src": "hotel-reservation:comp:registry",
+   "dst": "hotel-reservation:ext:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "register/deregister srv-reservation + health check"
+   },
+   "updated_at": "2026-12-03T11:02:27+00:00"
+  },
+  {
+   "id": 290,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:cache:reserve",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "GetMulti on _cap and per-night keys; fills misses (async Set)"
+   },
+   "updated_at": "2026-12-03T11:02:18+00:00"
+  },
+  {
+   "id": 296,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:ext:memc",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T11:02:27+00:00"
+  },
+  {
+   "id": 295,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:ext:mongo",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T11:02:27+00:00"
+  },
+  {
+   "id": 288,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:table:number",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T11:02:18+00:00"
+  },
+  {
+   "id": 286,
+   "src": "hotel-reservation:route:Reservation/CheckAvailability",
+   "dst": "hotel-reservation:table:reservation",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T11:02:08+00:00"
+  },
+  {
+   "id": 289,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:cache:reserve",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "reads and writes per-night count keys and _cap keys (no TTL)"
+   },
+   "updated_at": "2026-12-03T11:02:18+00:00"
+  },
+  {
+   "id": 294,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:ext:memc",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T11:02:27+00:00"
+  },
+  {
+   "id": 293,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:ext:mongo",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T11:02:27+00:00"
+  },
+  {
+   "id": 287,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:table:number",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T11:02:18+00:00"
+  },
+  {
+   "id": 285,
+   "src": "hotel-reservation:route:Reservation/MakeReservation",
+   "dst": "hotel-reservation:table:reservation",
+   "type": "uses",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T11:02:08+00:00"
+  },
+  {
+   "id": 318,
+   "src": "svc:hotel-reservation",
+   "dst": "hotel-reservation:log:journal",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T11:02:50+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "10 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

@@ -75,8 +75,8 @@ Step 10 - Nothing conclusive
 <examples>
 Example 1 - lock from a migration.
 "Writes time out since 14:08." The callers log "lock wait timeout"; a migration started at 14:05 holds a lock on
-the orders table (long transaction, owner = the migration user); git_log shows the migration in the 14:00
-snapshot. Root cause: the migration's lock.
+the orders table (long transaction, owner = the migration user); the migration file is dated 14:00.
+Root cause: the migration's lock.
 
 Example 2 - disk full on the primary.
 "The database refuses writes at 02:40." Its log: "no space left on device". `df` shows the data disk at 100%; a

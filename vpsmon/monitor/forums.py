@@ -15,7 +15,7 @@ import httpx
 
 from .. import web
 
-MAX_SEARCHES = 3
+MAX_SEARCHES = 5
 ALWAYS = ["stackoverflow.com", "serverfault.com", "stackexchange.com"]
 # forums the package cards don't name (key: package name, lower case)
 EXTRA = {

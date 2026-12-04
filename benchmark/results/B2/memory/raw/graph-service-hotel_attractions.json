@@ -1,0 +1,758 @@
+{
+ "markdown": "# Service hotel attractions (Level 2) **[INCOMPLETE]**\n\nGo gRPC service answering nearby restaurants/museums/cinemas for a hotel (in-memory geoindex, mongo source of truth). 3 RPCs called by hotel frontend.\n\n- code_folder: cmd/attractions; config: /etc/hotel/config.json + /etc/hotel/attractions.env (values masked); deploy_path: /opt/hotel/current/bin/attractions (systemd unit hotel@attractions on vps2); entry_point: no (gRPC only); grpc_port: 8089; language: Go (gRPC); logs: [\"journalctl -u hotel@attracti…\n\n## Entry points\n### backend_route\n- **Attractions/NearbyCinema (gRPC)** `hotel-attractions:route:Attractions/NearbyCinema` [services/attractions/server.go:184]: Returns cinema ids within 10 km of the hotel (max 5); called by frontend hotel-detail flow\n  - caller: hotel frontend (services/frontend/server.go:572); handler: (*Server).NearbyCinema; limits: maxSearchRadius=10 km, maxSearchResults=5; method: gRPC unary; path: /attractions.Attractions/NearbyCinema; request: Request{hotelId}; response: Result{attractionIds[]}\n  - passes through: obs gRPC interceptor chain\n  - uses: attractions-db.hotels (read)\n- **Attractions/NearbyMus (gRPC)** `hotel-attractions:route:Attractions/NearbyMus` [services/attractions/server.go:147]: Returns museum ids within 10 km of the hotel (max 5); called by frontend hotel-detail flow\n  - method: gRPC unary; path: /attractions.Attractions/NearbyMus; handler: (*Server).NearbyMus; request: Request{hotelId}; response: Result{attractionIds[]}; caller: hotel frontend (services/frontend/server.go:515); limits: maxSearchRadius=10 km, maxSearchResults=5\n  - passes through: obs gRPC interceptor chain\n  - uses: attractions-db.hotels (read)\n- **Attractions/NearbyRest (gRPC)** `hotel-attractions:route:Attractions/NearbyRest` [services/attractions/server.go:110]: Returns restaurant ids within 10 km of the hotel (max 5 results); called by frontend hotel-detail flow\n  - method: gRPC unary; path: /attractions.Attractions/NearbyRest; handler: (*Server).NearbyRest; request: Request{hotelId}; response: Result{attractionIds[]}; caller: hotel frontend (initAttractionsClient, services/frontend/server.go:458); limits: maxSearchRadius=10 km, maxSearchResults=5 (consts in se…\n  - passes through: obs gRPC interceptor chain\n  - uses: attractions-db.hotels (read)\n- **grpc.health.v1 Health (liveness)** `hotel-attractions:route:health` [obs/lifecycle.go:20]: gRPC health check service (Serving status), used by consul check and probes\n  - code: obs.ServeGRPC registers healthpb with status SERVING for \"\"; consul registration carries a gRPC check (5s interval, 2s timeout, deregister after 30m critical) in registry.Client.Register; used_by: [\"consul health check\", \"grpc health probe\"]; what: standard grpc.health.v1 Health service, regis…\n\n## Components\n### client\n- **jaeger tracer (opentracing)** `hotel-attractions:comp:Tracer` [tracing/tracer.go:18]: Jaeger client tracer; 1% sampling default; wraps RPCs and mongo calls in spans, reports to agent\n  - class: jaeger tracer via tracing.Init + otgrpc; note: probabilistic sampler, default ratio 0.01 (overridable by JAEGER_SAMPLE_RATIO env); reporter to jaeger agent at <jaegerAddress> (6831/udp); LogSpans=false; handlers open client spans named mongo_restaurant/mongo_museum/mongo_cinema around the hot…\n- **mongo.Client (attractions-db)** `hotel-attractions:comp:MongoClient` [cmd/attractions/db.go:34]: MongoDB client to attractions-db; all reads go through it, command monitor emits latency metrics\n  - class: mongo.Client (go.mongodb.org/mongo-driver v1.12.2); db: attractions-db; note: created in cmd/attractions/db.go initializeDatabase via obs.ClientOptions(uri) which attaches a command monitor (obs.MongoMonitor) that records every command's latency into mongo_op_duration_seconds; uri = mongodb:/…\n- **registry.Client (consul)** `hotel-attractions:comp:RegistryClient` [registry/registry.go:26]: Consul registration/deregistration client (register at startup, deregister on SIGTERM)\n  - class: registry.Client (registry.Client); what: wraps consul api.Client; Register(name srv-attractions, uuid, ip, port) at startup with gRPC health check (5s/2s, deregister 30m), Deregister on shutdown; address from config key consulAddress\n\n### middleware\n- **obs gRPC interceptor chain** `hotel-attractions:comp:interceptors` [obs/interceptors.go:40]: Shared interceptor chain: panic recovery, per-method metrics, error logging, opentracing span\n  - class: obs.ServerInterceptor + otgrpc.OpenTracingServerInterceptor; covers: all 3 business RPCs and the health service (every unary handler); what: recovery from panics (counts app_panics_total, returns Internal), counts/times each request (grpc_server_requests_total, grpc_server_request_duration_se…\n\n### repository\n- **in-memory geo indexes (x4)** `hotel-attractions:comp:GeoIndex` [services/attractions/server.go:293]: 4 in-memory clustering geo indexes (hotels/restaurants/museums/cinemas) loaded from mongo at startup, serve KNearest queries\n  - class: geoindex.ClusteringIndex (github.com/hailocab/go-geoindex); instances: indexH (hotels), indexR (restaurants), indexM (museums), indexC (cinemas); note: full collection is loaded into memory at startup via newGeoIndex* (Find with empty filter, curr.All); KNearest used with K=maxSearchResults=5…\n\n### service_class\n- **attractions.Server** `hotel-attractions:comp:Server` [services/attractions/server.go:31]: gRPC server: holds 4 in-memory geo indexes and all handlers (NearbyRest/NearbyMus/NearbyCinema)\n  - class: attractions.Server; fields: [\"indexH/indexR/indexM/indexC *geoindex.ClusteringIndex\", \"Registry *registry.Client\", \"Tracer opentracing.Tracer\", \"Port/IpAddr\", \"MongoClient *mongo.Client\"]; role: builds 4 in-memory geo indexes at startup (Run -> newGeoIndex*), registers srv-attractions in cons…\n\n## Resources\n### config_file\n- **/etc/hotel/config.json** `hotel-attractions:setting:config-file` [obs/lifecycle.go:64]: shared hotel config JSON: port, mongo URI, consul and jaeger addresses\n  - keys_used: [\"AttractionsPort=8089\", \"AttractionsMongoAddress (user/password masked; host vps3:27024, authSource=admin)\", \"consulAddress\", \"jaegerAddress\"]; note: live values verified on vps2 (sudo grep); repo config.json is the docker-compose variant (mongodb-attractions:27017 etc.). AttractionsIP i…\n\n### log_source\n- **journalctl -u hotel@attractions** `hotel-attractions:log:journal` [obs/metrics.go:88]: stderr/stdout via systemd journal; zerolog structured-ish console output\n  - format: zerolog ConsoleWriter to stdout (RFC3339 timestamps, NoColor, Caller, svc=attractions), journald captures it; level from LOG_LEVEL env (default info); note: logMessages metric counts lines by level; LogSpans=false so jaeger spans do NOT appear in logs; path: journalctl -u hotel@attractions; …\n\n### setting\n- **attractions.env (per-service env)** `hotel-attractions:setting:env-file` [tune/setting.go:32]: per-service environment file: metrics port, log level, GC, TLS, sample ratio (values unverified)\n  - note: values not readable (env access blocked as potential secrets); names inferred from the code: METRICS_PORT (9089 per L1), LOG_LEVEL (tune default info), GC (default 100), TLS (off by default), MEMC_TIMEOUT (unused here), JAEGER_SAMPLE_RATIO (default 0.01); where: /etc/hotel/attractions.env (Env…\n\n### table\n- **attractions-db.cinemas** `hotel-attractions:table:cinemas` [services/attractions/server.go:371]: cinemas collection: fed to the cinemas geo index (NearbyCinema results); not seeded by the service\n  - columns: [\"cinemaId\", \"lat\", \"lon\", \"cinemaName\", \"type\"]; db: attractions-db; functions: [\"newGeoIndexCinema Find all in services/attractions/server.go:371\"]; indexes: [\"_id only (NOT seeded at startup, no SeedOnce call for cinemas)\"]; note: loaded fully into the cinemas geo index at startup but ne…\n- **attractions-db.hotels** `hotel-attractions:table:hotels` [services/attractions/server.go:116]: hotels collection: source of the hotel's coordinates; read on every RPC and at startup\n  - db: attractions-db; columns: [\"hotelId\", \"lat\", \"lon\"]; indexes: [\"hotelId asc (created by SeedOnce)\"]; functions: [\"NearbyRest/NearbyMus/NearbyCinema Find by hotelId in services/attractions/server.go:116/153/190\", \"newGeoIndex Find all in services/attractions/server.go:297\", \"SeedOnce InsertMany in…\n- **attractions-db.museums** `hotel-attractions:table:museums` [services/attractions/server.go:346]: museums collection: fed to the museums geo index (NearbyMus results)\n  - columns: [\"museumId\", \"lat\", \"lon\", \"museumName\", \"type\"]; db: attractions-db; functions: [\"newGeoIndexMus Find all in services/attractions/server.go:346\", \"SeedOnce InsertMany in cmd/attractions/db.go:87\"]; indexes: [\"museumId asc (SeedOnce)\", \"_id\"]; note: loaded fully into the museums geo index a…\n- **attractions-db.restaurants** `hotel-attractions:table:restaurants` [services/attractions/server.go:321]: restaurants collection: fed to the restaurants geo index (NearbyRest results)\n  - columns: [\"restaurantId\", \"lat\", \"lon\", \"restaurantName\", \"rating\", \"type\"]; db: attractions-db; functions: [\"newGeoIndexRest Find all in services/attractions/server.go:321\", \"SeedOnce InsertMany in cmd/attractions/db.go:80\"]; indexes: [\"restaurantId asc (SeedOnce)\", \"_id\"]; note: loaded fully into …\n\n## Dependencies\n### library\n- **go.mongodb.org/mongo-driver** `hotel-attractions:dep:mongo-driver` [go.mod:17]: MongoDB driver\n  - declared: v1.12.2; role: MongoDB driver (attractions-db client)\n- **google.golang.org/grpc** `hotel-attractions:dep:grpc` [go.mod:19]: gRPC\n  - declared: v1.56.3; role: gRPC server for the Attractions service\n- **google/uuid** `hotel-attractions:dep:uuid` [go.mod:7]: uuid (consul instance id)\n  - declared: v1.4.0; role: consul service instance id\n- **hailocab/go-geoindex** `hotel-attractions:dep:go-geoindex` [go.mod:9]: go-geoindex (KNearest)\n  - declared: v0.0.0-20160127134810-64631bfe9711; role: in-memory clustering geo index for KNearest\n- **hashicorp/consul/api** `hotel-attractions:dep:consul-api` [go.mod:10]: Consul API client\n  - declared: v1.26.1 (replace consul => v1.15.7); role: service registration/lookup\n- **prometheus/client_golang** `hotel-attractions:dep:prometheus-client` [go.mod:14]: prometheus client_golang\n  - declared: v1.17.0; role: Prometheus /metrics on :9089\n- **rs/zerolog** `hotel-attractions:dep:zerolog` [go.mod:15]: zerolog\n  - declared: v1.31.0; role: structured logging to stdout (journal); level from LOG_LEVEL\n- **uber/jaeger-client-go** `hotel-attractions:dep:jaeger-client` [go.mod:16]: jaeger-client-go\n  - declared: v2.30.0+incompatible; role: jaeger reporter to agent UDP 6831\n",
+ "nodes": [
+  {
+   "id": "hotel-attractions:comp:Tracer",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "component",
+   "kind": "client",
+   "name": "jaeger tracer (opentracing)",
+   "summary": "Jaeger client tracer; 1% sampling default; wraps RPCs and mongo calls in spans, reports to agent",
+   "details": {
+    "class": "jaeger tracer via tracing.Init + otgrpc",
+    "note": "probabilistic sampler, default ratio 0.01 (overridable by JAEGER_SAMPLE_RATIO env); reporter to jaeger agent at <jaegerAddress> (6831/udp); LogSpans=false; handlers open client spans named mongo_restaurant/mongo_museum/mongo_cinema around the hotels Find; LogSpans means sampled spans are NOT written to the log file",
+    "reports_to": "jaeger :6831/udp"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 18,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:38+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:comp:MongoClient",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "component",
+   "kind": "client",
+   "name": "mongo.Client (attractions-db)",
+   "summary": "MongoDB client to attractions-db; all reads go through it, command monitor emits latency metrics",
+   "details": {
+    "class": "mongo.Client (go.mongodb.org/mongo-driver v1.12.2)",
+    "db": "attractions-db",
+    "note": "created in cmd/attractions/db.go initializeDatabase via obs.ClientOptions(uri) which attaches a command monitor (obs.MongoMonitor) that records every command's latency into mongo_op_duration_seconds; uri = mongodb://<AttractionsMongoAddress>",
+    "used_by": "all 3 RPCs (Find hotels by hotelId) and startup index loaders + SeedOnce"
+   },
+   "source_file": "cmd/attractions/db.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:38+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:comp:RegistryClient",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client (consul)",
+   "summary": "Consul registration/deregistration client (register at startup, deregister on SIGTERM)",
+   "details": {
+    "class": "registry.Client (registry.Client)",
+    "what": "wraps consul api.Client; Register(name srv-attractions, uuid, ip, port) at startup with gRPC health check (5s/2s, deregister 30m), Deregister on shutdown; address from config key consulAddress"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 26,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:28+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:comp:interceptors",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs gRPC interceptor chain",
+   "summary": "Shared interceptor chain: panic recovery, per-method metrics, error logging, opentracing span",
+   "details": {
+    "class": "obs.ServerInterceptor + otgrpc.OpenTracingServerInterceptor",
+    "covers": "all 3 business RPCs and the health service (every unary handler)",
+    "what": "recovery from panics (counts app_panics_total, returns Internal), counts/times each request (grpc_server_requests_total, grpc_server_request_duration_seconds), logs failed requests with method+code; otgrpc creates the server span that handlers extend with mongo_* client spans"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:comp:GeoIndex",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "component",
+   "kind": "repository",
+   "name": "in-memory geo indexes (x4)",
+   "summary": "4 in-memory clustering geo indexes (hotels/restaurants/museums/cinemas) loaded from mongo at startup, serve KNearest queries",
+   "details": {
+    "class": "geoindex.ClusteringIndex (github.com/hailocab/go-geoindex)",
+    "instances": "indexH (hotels), indexR (restaurants), indexM (museums), indexC (cinemas)",
+    "note": "full collection is loaded into memory at startup via newGeoIndex* (Find with empty filter, curr.All); KNearest used with K=maxSearchResults=5, radius=maxSearchRadius=10 km; indexes never refreshed after startup — new data in mongo is not served until process restart",
+    "source": "services/attractions/server.go:220-390"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 293,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:28+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:comp:Server",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "component",
+   "kind": "service_class",
+   "name": "attractions.Server",
+   "summary": "gRPC server: holds 4 in-memory geo indexes and all handlers (NearbyRest/NearbyMus/NearbyCinema)",
+   "details": {
+    "class": "attractions.Server",
+    "fields": [
+     "indexH/indexR/indexM/indexC *geoindex.ClusteringIndex",
+     "Registry *registry.Client",
+     "Tracer opentracing.Tracer",
+     "Port/IpAddr",
+     "MongoClient *mongo.Client"
+    ],
+    "role": "builds 4 in-memory geo indexes at startup (Run -> newGeoIndex*), registers srv-attractions in consul, creates grpc server with otgrpc + obs interceptors, optional TLS"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 31,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:23+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver",
+   "details": {
+    "declared": "v1.12.2",
+    "role": "MongoDB driver (attractions-db client)"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:17+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:grpc",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC",
+   "details": {
+    "declared": "v1.56.3",
+    "role": "gRPC server for the Attractions service"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:17+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:uuid",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google/uuid",
+   "summary": "uuid (consul instance id)",
+   "details": {
+    "declared": "v1.4.0",
+    "role": "consul service instance id"
+   },
+   "source_file": "go.mod",
+   "source_line": 7,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:go-geoindex",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "hailocab/go-geoindex",
+   "summary": "go-geoindex (KNearest)",
+   "details": {
+    "declared": "v0.0.0-20160127134810-64631bfe9711",
+    "role": "in-memory clustering geo index for KNearest"
+   },
+   "source_file": "go.mod",
+   "source_line": 9,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:17+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:consul-api",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "hashicorp/consul/api",
+   "summary": "Consul API client",
+   "details": {
+    "declared": "v1.26.1 (replace consul => v1.15.7)",
+    "role": "service registration/lookup"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:17+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:prometheus-client",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "prometheus/client_golang",
+   "summary": "prometheus client_golang",
+   "details": {
+    "declared": "v1.17.0",
+    "role": "Prometheus /metrics on :9089"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:zerolog",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "rs/zerolog",
+   "summary": "zerolog",
+   "details": {
+    "declared": "v1.31.0",
+    "role": "structured logging to stdout (journal); level from LOG_LEVEL"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:dep:jaeger-client",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "dependency",
+   "kind": "library",
+   "name": "uber/jaeger-client-go",
+   "summary": "jaeger-client-go",
+   "details": {
+    "declared": "v2.30.0+incompatible",
+    "role": "jaeger reporter to agent UDP 6831"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:route:Attractions/NearbyCinema",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Attractions/NearbyCinema (gRPC)",
+   "summary": "Returns cinema ids within 10 km of the hotel (max 5); called by frontend hotel-detail flow",
+   "details": {
+    "caller": "hotel frontend (services/frontend/server.go:572)",
+    "handler": "(*Server).NearbyCinema",
+    "limits": "maxSearchRadius=10 km, maxSearchResults=5",
+    "method": "gRPC unary",
+    "path": "/attractions.Attractions/NearbyCinema",
+    "request": "Request{hotelId}",
+    "response": "Result{attractionIds[]}"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 184,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:19+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:route:Attractions/NearbyMus",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Attractions/NearbyMus (gRPC)",
+   "summary": "Returns museum ids within 10 km of the hotel (max 5); called by frontend hotel-detail flow",
+   "details": {
+    "method": "gRPC unary",
+    "path": "/attractions.Attractions/NearbyMus",
+    "handler": "(*Server).NearbyMus",
+    "request": "Request{hotelId}",
+    "response": "Result{attractionIds[]}",
+    "caller": "hotel frontend (services/frontend/server.go:515)",
+    "limits": "maxSearchRadius=10 km, maxSearchResults=5"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 147,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:route:Attractions/NearbyRest",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Attractions/NearbyRest (gRPC)",
+   "summary": "Returns restaurant ids within 10 km of the hotel (max 5 results); called by frontend hotel-detail flow",
+   "details": {
+    "method": "gRPC unary",
+    "path": "/attractions.Attractions/NearbyRest",
+    "handler": "(*Server).NearbyRest",
+    "request": "Request{hotelId}",
+    "response": "Result{attractionIds[]}",
+    "caller": "hotel frontend (initAttractionsClient, services/frontend/server.go:458)",
+    "limits": "maxSearchRadius=10 km, maxSearchResults=5 (consts in server.go)"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 110,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:14+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:route:health",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "grpc.health.v1 Health (liveness)",
+   "summary": "gRPC health check service (Serving status), used by consul check and probes",
+   "details": {
+    "code": "obs.ServeGRPC registers healthpb with status SERVING for \"\"; consul registration carries a gRPC check (5s interval, 2s timeout, deregister after 30m critical) in registry.Client.Register",
+    "used_by": [
+     "consul health check",
+     "grpc health probe"
+    ],
+    "what": "standard grpc.health.v1 Health service, registered on the same gRPC listener (:8089)"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 20,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:19+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:setting:config-file",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "/etc/hotel/config.json",
+   "summary": "shared hotel config JSON: port, mongo URI, consul and jaeger addresses",
+   "details": {
+    "keys_used": [
+     "AttractionsPort=8089",
+     "AttractionsMongoAddress (user/password masked; host vps3:27024, authSource=admin)",
+     "consulAddress",
+     "jaegerAddress"
+    ],
+    "note": "live values verified on vps2 (sudo grep); repo config.json is the docker-compose variant (mongodb-attractions:27017 etc.). AttractionsIP is read by main.go but absent from config — registration falls back to getLocalIP()",
+    "where": "/etc/hotel/config.json (via env HOTEL_CONFIG, set in hotel@.service)"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 64,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:10+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:log:journal",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journalctl -u hotel@attractions",
+   "summary": "stderr/stdout via systemd journal; zerolog structured-ish console output",
+   "details": {
+    "format": "zerolog ConsoleWriter to stdout (RFC3339 timestamps, NoColor, Caller, svc=attractions), journald captures it; level from LOG_LEVEL env (default info); note: logMessages metric counts lines by level; LogSpans=false so jaeger spans do NOT appear in logs",
+    "path": "journalctl -u hotel@attractions",
+    "what": "startup/config lines, 'Failed get hotels/restaurant/museum/cinema data' errors (note: Msgf used with two args — the error value is NOT printed), interceptor 'request failed' lines with method+code, panic recoveries"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:27+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:setting:env-file",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "setting",
+   "name": "attractions.env (per-service env)",
+   "summary": "per-service environment file: metrics port, log level, GC, TLS, sample ratio (values unverified)",
+   "details": {
+    "note": "values not readable (env access blocked as potential secrets); names inferred from the code: METRICS_PORT (9089 per L1), LOG_LEVEL (tune default info), GC (default 100), TLS (off by default), MEMC_TIMEOUT (unused here), JAEGER_SAMPLE_RATIO (default 0.01)",
+    "where": "/etc/hotel/attractions.env (EnvironmentFile in hotel@.service)"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 32,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:10+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:table:cinemas",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "table",
+   "name": "attractions-db.cinemas",
+   "summary": "cinemas collection: fed to the cinemas geo index (NearbyCinema results); not seeded by the service",
+   "details": {
+    "columns": [
+     "cinemaId",
+     "lat",
+     "lon",
+     "cinemaName",
+     "type"
+    ],
+    "db": "attractions-db",
+    "functions": [
+     "newGeoIndexCinema Find all in services/attractions/server.go:371"
+    ],
+    "indexes": [
+     "_id only (NOT seeded at startup, no SeedOnce call for cinemas)"
+    ],
+    "note": "loaded fully into the cinemas geo index at startup but never seeded by this service — empty unless populated externally; NearbyCinema will return no results otherwise (unverified externally: could not query the live db with allowed commands)"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 371,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:table:hotels",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "table",
+   "name": "attractions-db.hotels",
+   "summary": "hotels collection: source of the hotel's coordinates; read on every RPC and at startup",
+   "details": {
+    "db": "attractions-db",
+    "columns": [
+     "hotelId",
+     "lat",
+     "lon"
+    ],
+    "indexes": [
+     "hotelId asc (created by SeedOnce)"
+    ],
+    "functions": [
+     "NearbyRest/NearbyMus/NearbyCinema Find by hotelId in services/attractions/server.go:116/153/190",
+     "newGeoIndex Find all in services/attractions/server.go:297",
+     "SeedOnce InsertMany in cmd/attractions/db.go:74"
+    ],
+    "note": "read on every RPC (Find by hotelId to get the hotel's lat/lon) + full load at startup; seeded with 6 hotels at startup"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 116,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:58+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:table:museums",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "table",
+   "name": "attractions-db.museums",
+   "summary": "museums collection: fed to the museums geo index (NearbyMus results)",
+   "details": {
+    "columns": [
+     "museumId",
+     "lat",
+     "lon",
+     "museumName",
+     "type"
+    ],
+    "db": "attractions-db",
+    "functions": [
+     "newGeoIndexMus Find all in services/attractions/server.go:346",
+     "SeedOnce InsertMany in cmd/attractions/db.go:87"
+    ],
+    "indexes": [
+     "museumId asc (SeedOnce)",
+     "_id"
+    ],
+    "note": "loaded fully into the museums geo index at startup; seeded with 6 museums"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 346,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:33:04+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-attractions:table:restaurants",
+   "level": 2,
+   "service": "hotel attractions",
+   "type": "resource",
+   "kind": "table",
+   "name": "attractions-db.restaurants",
+   "summary": "restaurants collection: fed to the restaurants geo index (NearbyRest results)",
+   "details": {
+    "columns": [
+     "restaurantId",
+     "lat",
+     "lon",
+     "restaurantName",
+     "rating",
+     "type"
+    ],
+    "db": "attractions-db",
+    "functions": [
+     "newGeoIndexRest Find all in services/attractions/server.go:321",
+     "SeedOnce InsertMany in cmd/attractions/db.go:80"
+    ],
+    "indexes": [
+     "restaurantId asc (SeedOnce)",
+     "_id"
+    ],
+    "note": "loaded fully into the restaurants geo index at startup; seeded with 6 restaurants"
+   },
+   "source_file": "services/attractions/server.go",
+   "source_line": 321,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:32:58+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 161,
+   "src": "svc:hotel-attractions",
+   "dst": "hotel-attractions:route:Attractions/NearbyCinema",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 160,
+   "src": "svc:hotel-attractions",
+   "dst": "hotel-attractions:route:Attractions/NearbyMus",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 159,
+   "src": "svc:hotel-attractions",
+   "dst": "hotel-attractions:route:Attractions/NearbyRest",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 162,
+   "src": "svc:hotel-attractions",
+   "dst": "hotel-attractions:route:health",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 168,
+   "src": "hotel-attractions:route:Attractions/NearbyCinema",
+   "dst": "hotel-attractions:comp:interceptors",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 167,
+   "src": "hotel-attractions:route:Attractions/NearbyMus",
+   "dst": "hotel-attractions:comp:interceptors",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 166,
+   "src": "hotel-attractions:route:Attractions/NearbyRest",
+   "dst": "hotel-attractions:comp:interceptors",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 165,
+   "src": "hotel-attractions:route:Attractions/NearbyCinema",
+   "dst": "hotel-attractions:table:hotels",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 164,
+   "src": "hotel-attractions:route:Attractions/NearbyMus",
+   "dst": "hotel-attractions:table:hotels",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  },
+  {
+   "id": 163,
+   "src": "hotel-attractions:route:Attractions/NearbyRest",
+   "dst": "hotel-attractions:table:hotels",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T10:33:33+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "6 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "open",
+   "why": "no nodes and no mark_none"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "8 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}
