@@ -275,7 +275,8 @@ async def t_git_show(ctx: RunContext, rev: str, path: str | None = None) -> str:
 
 
 async def t_run_script(ctx: RunContext, language: str, code: str) -> str:
-    r = await sandbox.run_script(_repo(), language, code, timeout=config.load().agent.script_timeout_s)
+    r = await sandbox.run_script(_repo(), language, code, timeout=config.load().agent.script_timeout_s,
+                                 hide_git=getattr(ctx, "hide_git", False))
     return mask(r.text(MAX_RESULT))
 
 

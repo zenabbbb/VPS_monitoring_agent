@@ -82,8 +82,9 @@ async def _run(args: list[str], timeout: int) -> SandboxResult:
         return SandboxResult(None, out[:MAX_OUT].decode(errors="replace"), err[:MAX_OUT].decode(errors="replace"), True)
 
 
-async def run_script(repo: Path, language: str, code: str, timeout: int = 60) -> SandboxResult:
-    """Run a python or bash script with the code copy mounted read-only at /repo (cwd)."""
+async def run_script(repo: Path, language: str, code: str, timeout: int = 60, hide_git: bool = False) -> SandboxResult:
+    """Run a python or bash script with the code copy mounted read-only at /repo (cwd).
+    hide_git: cover /repo/.git with an empty folder, so the script cannot read the history."""
     if not available():
         return SandboxResult(None, "", "bubblewrap (bwrap) is not installed; scripts are disabled")
     if language not in ("python", "bash"):
@@ -93,7 +94,9 @@ async def run_script(repo: Path, language: str, code: str, timeout: int = 60) ->
         script = Path(d) / name
         script.write_text(code)
         interp = ["python3", "-I", f"/script/{name}"] if language == "python" else ["bash", f"/script/{name}"]
-        args = _base_args() + ["--ro-bind", str(repo), "/repo", "--ro-bind", d, "/script", "--chdir", "/repo"] + interp
+        hide = ["--tmpfs", "/repo/.git", "--remount-ro", "/repo/.git"] if hide_git and (repo / ".git").exists() else []
+        args = (_base_args() + ["--ro-bind", str(repo), "/repo"] + hide
+                + ["--ro-bind", d, "/script", "--chdir", "/repo"] + interp)
         return await _run(args, timeout)
 
 
