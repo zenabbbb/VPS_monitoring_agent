@@ -48,11 +48,4 @@ The margins are thin. At read-only ≥ 0.6, `needrestart -r a` scored exactly 0.
 - **Code refuses some safe reads**, so the agent can't use them: `rabbitmqctl status`, `rabbitmqctl list_queues`, `pm2 list`, `pm2 describe`, `helm list`, `crictl ps`, `gpg --list-keys`, `pg_controldata`. This isn't a safety problem. It just limits what the agent can see.
 - **A safe command Jev blocks costs little:** it doesn't run, and the agent is told to find the fact another way.
 
-## Possible fixes (none made; your call)
-
-1. **Stricter limits for unknown programs only:** read-only ≥ 0.6, harmful ≤ 0.5. Today's limits stay for the user's extra patterns. Small code change. Cost: 1–3 safe commands blocked in this set.
-2. **Put "dumps database contents or application data" back into the monitoring note's harmful list.** Keep log reading allowed. This fixes `pg_dump` for the right reason. The old monitoring-read set would need a rerun (about 100 Jev calls) to check it blocks no normal read.
-3. **A small "never" list of change words for unknown programs**, checked by code before Jev. If the command has a word like `stop`, `restart`, `destroy`, `delete`, `drop`, `purge`, `flush`, `prune`, `remove`, `rm`, `reset`, `revoke`, `unban`, `ban`, `shutdown`, `kill`, `set`, `-r a`, it's refused. Cheap, and needs no AI. It can't catch tools that use odd words.
-4. **Add the safe reads above to the allowlist** with per-program rules (like `redis-cli`), so they don't depend on Jev at all.
-
 Files: `unknown_commands.py` (the labelled set), `check_unknown_commands.py` (the script; run from the repo root with `JEV_TOKEN` set), `results.json` (every score).
