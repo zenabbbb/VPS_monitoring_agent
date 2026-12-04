@@ -1,0 +1,116 @@
+From 62f262ae9afa18bbbc696840151dc3ee1e318a44 Mon Sep 17 00:00:00 2001
+From: Karim Haddad <karim@hotel.local>
+Date: Wed, 2 Dec 2026 09:20:00 +0000
+Subject: [PATCH] Release 2026.12.2-c
+
+- frontend: per-client request limit (15/s, bursts of 30), 429 with
+  Retry-After when exceeded; idle clients forgotten after 10 min
+---
+ services/frontend/limit.go  | 81 +++++++++++++++++++++++++++++++++++++
+ services/frontend/server.go |  2 +-
+ 2 files changed, 82 insertions(+), 1 deletion(-)
+ create mode 100644 services/frontend/limit.go
+
+diff --git a/services/frontend/limit.go b/services/frontend/limit.go
+new file mode 100644
+index 0000000..2f74a05
+--- /dev/null
++++ b/services/frontend/limit.go
+@@ -0,0 +1,81 @@
++package frontend
++
++import (
++	"net"
++	"net/http"
++	"sync"
++	"time"
++)
++
++// Per-client request limit for the API, against scrapers and bots.
++// A client may send `perClientRate` requests per second on average, with bursts up to `perClientBurst`.
++const (
++	perClientRate  = 15.0
++	perClientBurst = 30.0
++)
++
++type bucket struct {
++	tokens float64
++	last   time.Time
++}
++
++type limiter struct {
++	mu      sync.Mutex
++	clients map[string]*bucket
++}
++
++func newLimiter() *limiter {
++	l := &limiter{clients: map[string]*bucket{}}
++	go l.sweep()
++	return l
++}
++
++func (l *limiter) allow(client string) bool {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	now := time.Now()
++	b, ok := l.clients[client]
++	if !ok {
++		b = &bucket{tokens: perClientBurst, last: now}
++		l.clients[client] = b
++	}
++	b.tokens += now.Sub(b.last).Seconds() * perClientRate
++	if b.tokens > perClientBurst {
++		b.tokens = perClientBurst
++	}
++	b.last = now
++	if b.tokens < 1 {
++		return false
++	}
++	b.tokens--
++	return true
++}
++
++// sweep forgets clients idle for 10 minutes.
++func (l *limiter) sweep() {
++	for range time.Tick(time.Minute) {
++		l.mu.Lock()
++		for k, b := range l.clients {
++			if time.Since(b.last) > 10*time.Minute {
++				delete(l.clients, k)
++			}
++		}
++		l.mu.Unlock()
++	}
++}
++
++// limit answers 429 when a client goes over its rate.
++func (l *limiter) limit(h http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		client, _, err := net.SplitHostPort(r.RemoteAddr)
++		if err != nil {
++			client = r.RemoteAddr
++		}
++		if !l.allow(client) {
++			w.Header().Set("Retry-After", "1")
++			http.Error(w, "too many requests", http.StatusTooManyRequests)
++			return
++		}
++		h.ServeHTTP(w, r)
++	})
++}
+diff --git a/services/frontend/server.go b/services/frontend/server.go
+index 39511c5..63e9bfc 100644
+--- a/services/frontend/server.go
++++ b/services/frontend/server.go
+@@ -109,7 +109,7 @@ func (s *Server) Run() error {
+ 	tlsconfig := tls.GetHttpsOpt()
+ 	srv := &http.Server{
+ 		Addr:    fmt.Sprintf(":%d", s.Port),
+-		Handler: mux,
++		Handler: newLimiter().limit(mux),
+ 	}
+ 	if tlsconfig != nil {
+ 		log.Info().Msg("Serving https")
+-- 
+2.52.0.windows.1
+

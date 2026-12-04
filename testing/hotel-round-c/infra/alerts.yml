@@ -1,0 +1,191 @@
+groups:
+  - name: hosts
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.job }} target {{ $labels.instance }} is not answering scrapes"}
+      - alert: HostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.host }} has under 10% memory available"}
+      - alert: OOMKillDetected
+        expr: increase(node_vmstat_oom_kill[5m]) > 0
+        labels: {severity: critical}
+        annotations: {summary: "The kernel killed a process for memory on {{ $labels.host }}"}
+      - alert: HostDiskFull
+        expr: node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes < 0.10
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.mountpoint }} on {{ $labels.host }} is over 90% full"}
+      - alert: HostHighCPU
+        expr: 1 - avg by (host) (rate(node_cpu_seconds_total{mode="idle"}[2m])) > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "CPU on {{ $labels.host }} over 90% for 5 minutes"}
+      - alert: ClockSkew
+        expr: abs(node_timex_offset_seconds) > 0.5
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "Clock on {{ $labels.host }} is off by over 0.5 s"}
+
+  - name: units
+    rules:
+      - alert: ServiceDown
+        expr: node_systemd_unit_state{state="failed"} == 1
+        for: 30s
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.name }} on {{ $labels.host }} has failed"}
+      - alert: ServiceRestarting
+        expr: increase(node_systemd_service_restart_total[10m]) > 2
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.name }} on {{ $labels.host }} restarted {{ $value | humanize }} times in 10 minutes"}
+
+  - name: app
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          # Canceled = the caller gave up (visitors leaving); not a server error.
+          sum by (service, method) (rate(grpc_server_requests_total{code!~"OK|Canceled"}[2m]))
+            / sum by (service, method) (rate(grpc_server_requests_total[2m])) > 0.05
+          and sum by (service, method) (rate(grpc_server_requests_total[2m])) > 0.05
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} {{ $labels.method }}: {{ $value | humanizePercentage }} of calls fail"}
+      - alert: HighErrorRate
+        expr: |
+          # Over 5% and over twice the route's usual 5xx share (visitors who leave early cause a steady few %).
+          sum by (service, route) (rate(http_requests_total{code=~"5.."}[2m]))
+            / sum by (service, route) (rate(http_requests_total[2m])) > 0.05
+          and sum by (service, route) (rate(http_requests_total{code=~"5.."}[2m]))
+            / sum by (service, route) (rate(http_requests_total[2m]))
+            > 2 * avg_over_time((sum by (service, route) (rate(http_requests_total{code=~"5.."}[2m]))
+            / sum by (service, route) (rate(http_requests_total[2m])))[1h:1m])
+          and sum by (service, route) (rate(http_requests_total[2m])) > 0.05
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} {{ $labels.route }}: {{ $value | humanizePercentage }} of requests return 5xx"}
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95, sum by (service, route, le) (rate(http_request_duration_seconds_bucket[2m]))) > 1
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} {{ $labels.route }} p95 latency is {{ $value | humanizeDuration }}"}
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95, sum by (service, method, le) (rate(grpc_server_request_duration_seconds_bucket[2m]))) > 0.5
+          and sum by (service, method) (rate(grpc_server_request_duration_seconds_count[2m])) > 0.05
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} {{ $labels.method }} p95 latency is {{ $value | humanizeDuration }}"}
+      - alert: ErrorLogBurst
+        # Over 30 lines and over 2.5x the service's usual error-log rate over the last hour.
+        expr: |
+          sum by (service) (increase(app_log_messages_total{level=~"error|fatal|panic"}[5m])) > 30
+          and sum by (service) (increase(app_log_messages_total{level=~"error|fatal|panic"}[5m]))
+            > 2.5 * avg_over_time(sum by (service) (increase(app_log_messages_total{level=~"error|fatal|panic"}[5m]))[1h:5m])
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} wrote {{ $value | humanize }} error log lines in 5 minutes"}
+      - alert: PanicsDetected
+        expr: sum by (service, method) (increase(app_panics_total[5m])) > 0
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.service }} recovered from a panic in {{ $labels.method }}"}
+      - alert: InFlightRequestsHigh
+        expr: sum by (service) (requests_in_flight) > 50
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} has {{ $value }} requests in flight"}
+      - alert: ResponseSizeHigh
+        expr: |
+          histogram_quantile(0.95, sum by (service, route, le) (rate(http_response_size_bytes_bucket[5m]))) > 1e6
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} {{ $labels.route }} p95 response size is {{ $value | humanize1024 }}B"}
+      - alert: LeakSuspected
+        expr: |
+          deriv(process_resident_memory_bytes{job="hotel"}[15m]) > 100e3
+          or deriv(process_open_fds{job="hotel"}[15m]) > 0.2
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.service }} memory or open files keep growing"}
+      - alert: FDsNearLimit
+        expr: process_open_fds{job="hotel"} / process_max_fds{job="hotel"} > 0.8
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.service }} uses {{ $value | humanizePercentage }} of its open-file limit"}
+
+  - name: users
+    rules:
+      - alert: ProbeFailed
+        expr: probe_success == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "Probe {{ $labels.probe }} ({{ $labels.instance }}) fails"}
+      - alert: ActionFailuresHigh
+        expr: |
+          sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m])) > 0.05
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "User action {{ $labels.action }}: {{ $value | humanizePercentage }} fail"}
+
+  - name: web
+    rules:
+      - alert: WebConnectionsNearLimit
+        # nginx worker_connections is 768 per worker (Ubuntu default), 2 workers on vps1.
+        expr: nginx_connections_active > 0.8 * 1536
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "nginx on {{ $labels.host }} has {{ $value }} active connections"}
+
+  - name: datastores
+    rules:
+      - alert: DBConnectionsNearMax
+        expr: |
+          mongodb_ss_connections{conn_type="current"}
+            / (mongodb_ss_connections{conn_type="current"} + mongodb_ss_connections{conn_type="available"}) > 0.8
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "MongoDB {{ $labels.db }} uses {{ $value | humanizePercentage }} of its connections"}
+      - alert: DBSlowQueries
+        expr: rate(mongodb_ss_metrics_queryExecutor_scannedObjects[5m]) > 20000
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "MongoDB {{ $labels.db }} scans {{ $value | humanize }} documents/s"}
+      - alert: DBLoadHigh
+        # Compared with the database's own last hour: load differs a lot between databases.
+        expr: |
+          sum by (db) (rate(mongodb_ss_opcounters[2m])) > 50
+          and sum by (db) (rate(mongodb_ss_opcounters[2m]))
+            > 2 * avg_over_time(sum by (db) (rate(mongodb_ss_opcounters[2m]))[1h:1m])
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "MongoDB {{ $labels.db }} runs {{ $value | humanize }} operations/s, over twice its usual load"}
+      - alert: CacheEvictionsHigh
+        expr: rate(memcached_items_evicted_total[5m]) > 1
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "memcached {{ $labels.cache }} evicts {{ $value | humanize }} items/s"}
+      - alert: CacheHitRatioLow
+        # Compared with the cache's own last hour; only for caches that usually hit (over 30%).
+        # The reservation cache is left out: its hit ratio swings with how many capacity keys are loaded.
+        expr: |
+          (sum by (cache) (rate(memcached_commands_total{command="get", status="hit", cache!="reservation"}[5m]))
+            / sum by (cache) (rate(memcached_commands_total{command="get", cache!="reservation"}[5m])))
+          < 0.7 * avg_over_time((sum by (cache) (rate(memcached_commands_total{command="get", status="hit", cache!="reservation"}[5m]))
+            / sum by (cache) (rate(memcached_commands_total{command="get", cache!="reservation"}[5m])))[1h:1m])
+          and avg_over_time((sum by (cache) (rate(memcached_commands_total{command="get", status="hit", cache!="reservation"}[5m]))
+            / sum by (cache) (rate(memcached_commands_total{command="get", cache!="reservation"}[5m])))[1h:1m]) > 0.3
+          and sum by (cache) (rate(memcached_commands_total{command="get", cache!="reservation"}[5m])) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "memcached {{ $labels.cache }} hit ratio fell to {{ $value | humanizePercentage }}"}
+
+  - name: monitoring
+    rules:
+      - alert: AlertmanagerNotificationsFailing
+        expr: rate(alertmanager_notifications_failed_total[5m]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Alertmanager cannot deliver to {{ $labels.integration }}"}

@@ -1,0 +1,1668 @@
+{
+ "id": 6,
+ "title": "New per-client rate limiter in hotel-frontend throttles ALL users behind nginx (429 storm)",
+ "trigger": "alertmanager",
+ "question": null,
+ "status": "done",
+ "verdict": "root_cause",
+ "confidence": 0.95,
+ "summary": "The ActionFailuresHigh alerts (login 23.26%, reserve 54.05%, search 5.74%, firing 11:24\u201311:31) are caused by the per-client rate limiter deployed into hotel-frontend at 2026-12-03 11:20:21 (build commit 62f262a, frontend process started 11:20:45), which ships the change from repo commit f55ab46 (services/frontend/limit.go + server.go). The limiter is a token bucket of 15 req/s (burst 30) keyed on `r.RemoteAddr`. Because the frontend runs behind the nginx reverse proxy, `r.RemoteAddr` is 127.0.0.1 for every client \u2014 the real client IP arrives in X-Forwarded-For (set by nginx, sites-available/hotel:20) but is ignored by the limiter. Result: the entire site shares ONE 15 req/s bucket. The traffic generator alone sends ~15.3 req/s from a single source IP (8 workers at gap 8/15 s + a journey every 10 s + ~5% bot/impatient noise), so demand sits at/above the cap and the bucket drains continuously, making the 429 share of all actions climb steadily (first 429 at 11:21:30, alerts fired after the 2-minute `for` clause). Consequences at 11:32: ~40\u201349% of search requests, 54% of reservations, 23% of logins, and ~5% of recommendations are rejected with HTTP 429 (\"too many requests\"); any real user is equally throttled. Pre-existing, unrelated issues observed but not the cause: 500 bursts exactly at service-restart moments (11:20:22\u201336 deploy restarts on vps2, 11:29:10 systemd reexec by unattended-upgrades) and an earlier ~11:10\u201311:20 all-host power-off window (vps2 powered off Dec 3 00:24, booted 11:10; reason off-record) which produced the urlerror spike.",
+ "evidence": [
+  {
+   "ref": "E28",
+   "detail": "services/frontend/limit.go (commit f55ab46): perClientRate=15.0, perClientBurst=30.0 token bucket; allow(client) keyed by client from net.SplitHostPort(r.RemoteAddr); limit() returns http.Error(w, \"too many requests\", http.StatusTooManyRequests).",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "git: show f55ab46 services/frontend/limit.go",
+   "kind": "code",
+   "quote": "perClientRate  = 15.0",
+   "quote_found": true
+  },
+  {
+   "ref": "E48",
+   "detail": "git diff f55ab46~1..f55ab46 services/frontend/server.go: Handler changed from `mux` to `newLimiter().limit(mux)` in Server.Run().",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "git: diff f55ab46~1 services/frontend/server.go",
+   "kind": "code",
+   "quote": "+\t\tHandler: newLimiter().limit(mux),",
+   "quote_found": true
+  },
+  {
+   "ref": "E21",
+   "detail": "Prometheus build_info: every running service (incl. frontend on vps1:9080) exports commit=62f262a \u2014 the freshly deployed build containing the limiter.",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E21",
+   "source": "promql: build_info",
+   "kind": "metric",
+   "quote": "{__name__=build_info,commit=62f262a,exported_service=frontend,host=vps1,instance=vps1:9080...} = 1",
+   "quote_found": false
+  },
+  {
+   "ref": "E50",
+   "detail": "vps1: frontend PID 2195 STARTED Thu Dec 3 11:20:45 2026 (binaries in /opt/hotel/current/bin/ dated 11:20:21, E23) \u2014 the moment the limiter went live.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: systemctl list-units --type=service --state=running --no-pager | grep -iE 'hotel|front|nginx' | head; echo ===; ps -o pid,lstart,cmd -p 2195",
+   "kind": "command",
+   "quote": "2195 Thu Dec  3 11:20:45 2026 /opt/hotel/current/bin/frontend",
+   "quote_found": true
+  },
+  {
+   "ref": "E43",
+   "detail": "sim_action_failures_total{action=\"search\",reason=\"http_429\"} (mon hotel-traffic): 0 until 11:21:30, then 6, 20, 37, 48 ... 417 by 11:37 \u2014 first 429s within 90 s of the new frontend starting, rising monotonically.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "promql: sim_action_failures_total{action=\"search\",reason=\"http_429\"} [2026-12-03T11:15:00Z .. now]",
+   "kind": "metric",
+   "quote": "11:21:30=6 11:22:00=20 11:22:30=37",
+   "quote_found": true
+  },
+  {
+   "ref": "E42",
+   "detail": "nginx sites-available/hotel: proxy_pass http://hotel_frontend + proxy_set_header X-Forwarded-For \u2014 all clients arrive at the frontend as 127.0.0.1, so the limiter's per-RemoteAddr key is one bucket for everyone; E51 confirms no limit_req/limit_conn in nginx (429s are the app's).",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep -nE 'proxy_pass|X-Forwarded|set_real_ip|keepalive' /etc/nginx/sites-available/hotel",
+   "kind": "config",
+   "quote": "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+   "quote_found": true
+  },
+  {
+   "ref": "E36",
+   "detail": "vps1 /var/log/nginx/hotel_access.log: 429 responses from client 10.97.0.215 (mon) with 18-byte body = the limiter's \"too many requests\" (not an nginx error page).",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E36",
+   "source": "ssh vps1: tail -n 5000 /var/log/nginx/hotel_access.log | grep -cE ' 429 '; echo ===500; tail -n 5000 /var/log/nginx/hotel_access.log | grep -E ' 500 ' | head -n 3; echo ===429sample; tail -n 5000 /var/log/nginx/hotel_access.log | grep -E ' 429 ' | head -n 3",
+   "kind": "log",
+   "quote": "10.97.0.215 [2026-12-03T11:30:08+00:00] \"GET /hotels?...\" 429 18 rt=0.000 urt=0.000 us=429",
+   "quote_found": false
+  },
+  {
+   "ref": "E33",
+   "detail": "Traffic generator pacing (hotel-traffic.py): 8 workers each with gap=WORKERS/RATE=8/15 s => 15 rps baseline, plus journeys (login+search+reserve) every 10 s and ~5% bot/impatient requests from the same single source IP \u2014 aggregate demand \u2265 the 15 rps single shared bucket.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "ssh mon: sed -n 120,200p /opt/hotel-traffic/hotel-traffic.py",
+   "kind": "code",
+   "quote": "gap = WORKERS / RATE",
+   "quote_found": true
+  },
+  {
+   "ref": "E25",
+   "detail": "5m failure-ratio trend: reserve climbs 0% (11:21) -> 20.7% (11:24:30) -> 54.05% (11:32); login 2.2% (11:21) -> 23.81% (11:32); search ~5.7\u20136% sustained after 11:22; recommend ~5% (stayed under the 5%+2m alert line). Matches alert values exactly.",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E25",
+   "source": "promql: sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m])) [2026-12-03T11:00:00Z .. now]",
+   "kind": "metric",
+   "quote": "{action=reserve}: 11:24:30=0.2069 ... 11:32:00=0.5405",
+   "quote_found": false
+  },
+  {
+   "ref": "E29",
+   "detail": "reserve failures over 30m are http_429 only (52.4, no urlerror/500) \u2014 the 54% reserve failure is entirely rate limiting.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "promql: sum by (action, reason) (increase(sim_action_failures_total{action=\"reserve\"}[30m]))",
+   "kind": "metric",
+   "quote": "{action=reserve,reason=http_429} = 52.4",
+   "quote_found": true
+  },
+  {
+   "ref": "E38",
+   "detail": "500s are pre-existing and restart-correlated, not the cause: sim_action_failures_total{reason=\"http_500\"} flat at search=98/recommend=70/login=1 from 11:15\u201311:20, jump at 11:20:30\u201311:21:00 (deploy restarts of vps2 services, E37) and a small bump at 11:29:30 (systemd reexec from unattended-upgrades at 11:29:04, E40).",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E38",
+   "source": "promql: sim_action_failures_total{reason=\"http_500\"} [2026-12-03T11:15:00Z .. now]",
+   "kind": "metric",
+   "quote": "{...action=recommend...reason=http_500...}: 11:20:00=70 11:20:30=92 11:21:00=106",
+   "quote_found": false
+  },
+  {
+   "ref": "E18",
+   "detail": "Alert rule: sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m])) > 0.05, for: 2m \u2014 why the rising 429 share fired the three alerts.",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E18",
+   "source": "ssh mon: grep -n -A 12 'ActionFailuresHigh' /etc/prometheus/rules/alerts.yml",
+   "kind": "config",
+   "quote": "expr: | sum by (action) (rate(sim_action_failures_total[5m])) / ... > 0.05",
+   "quote_found": false
+  }
+ ],
+ "recommendation": "Fix the limiter key in services/frontend/limit.go (limit() function): use the real client IP from the first entry of the X-Forwarded-For header (already set by nginx, sites-available/hotel:20) instead of r.RemoteAddr, so each real client gets its own 15 rps/burst 30 bucket. Additionally, verify perClientRate=15 fits legitimate per-client usage \u2014 the load generator's legitimate aggregate (~15.3 rps) already sits at the cap, so even with per-IP keys the generator's single IP will still be throttled; consider raising perClientRate (e.g. 50) or configuring per-real-IP limiting in nginx (limit_req keyed on $remote_addr) instead of in the app. Short-term mitigation: revert the frontend binary to the pre-f55ab46 build (or temporarily disable/raise the limit) and re-deploy to vps1, then confirm sim_action_failures_total{reason=\"http_429\"} stops climbing. Separately, investigate why all four hosts were powered off from 2026-12-03 00:24 (vps2, per `last -x`) until the 11:10 boot, and why vps2's backends were restarted again at 11:29 by an unattended-upgrades systemd reexec \u2014 both produced transient urlerror/500 noise but are not the cause of these alerts.",
+ "services": [
+  "hotel-frontend",
+  "hotel-traffic",
+  "nginx"
+ ],
+ "token_budget": 2000000,
+ "tokens_used": 203026,
+ "tokens_raw": 826950,
+ "tokens_cached": 693248,
+ "group_key": "{}:{}",
+ "memory_used": [],
+ "feedback": null,
+ "error": null,
+ "created_at": "2026-12-03T11:32:16+00:00",
+ "started_at": "2026-12-03T11:32:16+00:00",
+ "ended_at": "2026-12-03T11:39:40+00:00",
+ "checks": {
+  "playbooks": [
+   "after-change",
+   "app-process"
+  ],
+  "no_playbook_reason": "",
+  "plan": [
+   {
+    "step": "Understand trigger",
+    "status": "done",
+    "note": "Trigger: login 23%/reserve 54%/search 5.7% fail, firing 11:24-11:31. Reasons: http_429 dominant + pre-existing 500 bursts from restarts.",
+    "ref": "E25",
+    "checked": true,
+    "source": "promql: sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m])) [2026-12-03T11:00:00Z .. now]"
+   },
+   {
+    "step": "Load playbooks",
+    "status": "done",
+    "note": "Loaded.",
+    "ref": "",
+    "checked": false,
+    "source": ""
+   },
+   {
+    "step": "Understand sim_* metrics",
+    "status": "done",
+    "note": "Rule = 5m fail-rate per action >5% for 2m; reasons in reason label.",
+    "ref": "E18",
+    "checked": true,
+    "source": "ssh mon: grep -n -A 12 'ActionFailuresHigh' /etc/prometheus/rules/alerts.yml"
+   },
+   {
+    "step": "H2: rate limiter deploy causes 429 failures",
+    "status": "done",
+    "note": "PROVEN: frontend PID 2195 started 11:20:45 with build 62f262a (binaries 11:20:21) = f55ab46's limiter (limit.go 15rps/burst30 keyed on RemoteAddr; server.go Run: newLimiter().limit(mux)). Behind nginx all clients are 127.0.0.1 -> one shared 15 rps bucket; generator sends ~15.3 rps (8 workers gap=8/15 + journeys + bot/impatient) from single IP 10.97.0.215. 429 counters start 11:21:30 (search 6), alert 11:24. Nginx access log 429 body=18B = 'too many requests' app response; no limit_req in nginx. ",
+    "ref": "E43",
+    "checked": true,
+    "source": "promql: sim_action_failures_total{action=\"search\",reason=\"http_429\"} [2026-12-03T11:15:00Z .. now]"
+   },
+   {
+    "step": "Investigate 500s on search/recommend",
+    "status": "done",
+    "note": "Pre-existing 500s: flat until 11:20 (search=98), jump 98->206 at 11:20:30-11:21:00 (deploy restart of vps2 services 11:20:22-36), small bump at 11:29:30 (unattended-upgrade systemd reexec 11:29:04 restarted all hotel@* + memcached). gRPC code=Internal on GetProfiles/GetRates/CheckAvailability at 11:26 = sporadic, not alert cause.",
+    "ref": "E38",
+    "checked": true,
+    "source": "promql: sim_action_failures_total{reason=\"http_500\"} [2026-12-03T11:15:00Z .. now]"
+   },
+   {
+    "step": "Explain 54% reserve failure exactly",
+    "status": "done",
+    "note": "reserve 54% = 429 only (no other reason; 52-54 429s in 30m, rate 0.069-0.078 vs 0.13 rps total).",
+    "ref": "E29",
+    "checked": true,
+    "source": "promql: sum by (action, reason) (increase(sim_action_failures_total{action=\"reserve\"}[30m]))"
+   },
+   {
+    "step": "Check reboot context",
+    "status": "done",
+    "note": "Hosts were down ~11:10-11:20 (uptime 21min; vps2 last: powered off Dec 3 00:24, booted 11:10 - extended outage, reason unknown/off-record); explains urlerror spike 11:11-11:15 and Dec 1 100% alerts. Not the cause of these alerts (429s start 11:21:30, after 11:20:45 frontend restart).",
+    "ref": "E1",
+    "checked": true,
+    "source": "ssh vps1: uptime"
+   }
+  ]
+ },
+ "alert_count": 3,
+ "alerts": [
+  {
+   "id": 50,
+   "name": "ActionFailuresHigh",
+   "status": "firing",
+   "labels": {
+    "action": "login",
+    "alertname": "ActionFailuresHigh",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "User action login: 23.26% fail"
+   },
+   "starts_at": "2026-12-03T11:27:43.722Z",
+   "ends_at": null
+  },
+  {
+   "id": 51,
+   "name": "ActionFailuresHigh",
+   "status": "firing",
+   "labels": {
+    "action": "reserve",
+    "alertname": "ActionFailuresHigh",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "User action reserve: 54.05% fail"
+   },
+   "starts_at": "2026-12-03T11:24:23.722Z",
+   "ends_at": null
+  },
+  {
+   "id": 52,
+   "name": "ActionFailuresHigh",
+   "status": "firing",
+   "labels": {
+    "action": "search",
+    "alertname": "ActionFailuresHigh",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "User action search: 5.748% fail"
+   },
+   "starts_at": "2026-12-03T11:31:13.722Z",
+   "ends_at": null
+  }
+ ],
+ "events": [
+  {
+   "id": 140,
+   "ts": "2026-12-03T11:32:16+00:00",
+   "type": "info",
+   "content": {
+    "message": "queued"
+   }
+  },
+  {
+   "id": 141,
+   "ts": "2026-12-03T11:32:34+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 142,
+   "ts": "2026-12-03T11:32:34+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "step": "Understand trigger: 3 ActionFailuresHigh alerts (login 23%, reserve 54%, search 5.7%) since 11:24-11:31",
+       "status": "done"
+      },
+      {
+       "step": "Load app-process + after-change playbooks; find the action-failure metric definition",
+       "status": "in_progress"
+      },
+      {
+       "step": "H1: outage from host reboots ~11:10 (all 4 hosts up only 21 min): check exact failure start vs service start times (frontend 11:20, vps2 backends 11:29)",
+       "status": "pending"
+      },
+      {
+       "step": "H2: recent deploy/config change (commit f55ab46 / e1476a9) broke login/reserve/search logic",
+       "status": "pending"
+      },
+      {
+       "step": "H3: MongoDB/resource issue on vps3 causing slow/failed queries",
+       "status": "pending"
+      },
+      {
+       "step": "Determine why hosts rebooted and why vps2 backends started only at 11:29",
+       "status": "pending"
+      },
+      {
+       "step": "Submit report",
+       "status": "pending"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 143,
+   "ts": "2026-12-03T11:32:34+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "playbook",
+    "args": {
+     "name": "app-process"
+    }
+   }
+  },
+  {
+   "id": 144,
+   "ts": "2026-12-03T11:32:34+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "playbook",
+    "args": {
+     "name": "after-change"
+    }
+   }
+  },
+  {
+   "id": 145,
+   "ts": "2026-12-03T11:32:34+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "prometheus_query",
+    "args": {
+     "kind": "metric_names",
+     "match": ".*action.*"
+    }
+   }
+  },
+  {
+   "id": 146,
+   "ts": "2026-12-03T11:32:35+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Understand trigger: 3 ActionFailuresHigh alerts (login 23%, reserve 54%, search 5.7%) since 11:24-11:31\n[~] Load app-process + after-change playbooks; find the action-failure metric definition\n[ ] H1: outage from host reboots ~11:10 (all 4 hosts up only 21 min): check exact failure start vs service start times (frontend 11:20, vps2 backends 11:29)\n[ ] H2: recent deploy/config change (commit f55ab46 / e1476a9) broke login/reserve/search logic\n[ ] H3: MongoDB/resource issue on vps3 causing slow/failed queries\n[ ] Determine why hosts rebooted and why vps2 backends started only at 11:29\n[ ] Submit report\nNot checked (no valid ref): Understand trigger: 3 ActionFailuresHigh alerts (login 23%, . Give the ref of the result that showed it (your refs are E1-E16), or set the item back to pending.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 147,
+   "ts": "2026-12-03T11:32:35+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "playbook",
+    "result": "# Playbook: app-process\n(when: the application itself errors (exceptions, 5xx), crashes or restarts, hangs, or is slow)\n\n<objective>\nFind why the application errors, crashes, hangs or is slow, down to the code path (file:line) and what triggers\nit. Stop going deeper once a step explains the symptom with evidence.\n</objective>\n\n<inputs>\nThe trigger (alert or question) with its time window, the app's logs (read_log), request and resource metrics\n(promql), the code copy, and the memory map for what the app calls.\n</inputs>\n\n<steps>\nStep 1 - Scope the symptom\n  Goal: know what users see, where, and since when.\n  Action: which endpoints or features, since when (read_log mode=count on the errors, or request metrics in\n  promql), all requests or some.\n  Done when: you can state \"these requests fail at this rate since HH:MM\".\n\nStep 2 - Is it running\n  Goal: rule the process in or out.\n  Action: its processes, the process manager's status, restarts and their times, out-of-memory kills\n  (`journalctl -k`). If it died: the last lines of its log before each exit, and why.\n  Done when: you know it is up, or when it stopped and what shows why (or \"unknown\").\n\nStep 3 - Errors (suspect a)\n  Goal: the most frequent error shape that started at or just before the symptom.\n  Action: read_log level=error mode=patterns over the window; read full examples (context=2) and follow the stack\n  trace into the code (file:line).\n  Done when: the error is traced to a file:line, or no error matches the symptom start.\n\nStep 4 - What it calls (suspect b)\n  Goal: find out whether the cause is behind the app.\n  Action: if the error comes from a database, cache, queue or outside service, that part is the next suspect;\n  load its playbook.\n  Done when: the called part is cleared, or its playbook is loaded.\n\nStep 5 - Resources (suspect c)\n  Goal: rule resource exhaustion in or out.\n  Action: memory growth (a leak), CPU, file descriptors, threads, the worker pool exhausted.\n  Done when: each resource has a value from this investigation.\n\nStep 6 - Config and environment (suspect d)\n  Goal: rule a bad setting in or out.\n  Action: a setting, an environment variable (by name only) or a file the app reads changed or is missing.\n  Done when: the relevant settings are checked, or none relates to the error.\n\nStep 7 - Something changed just before (suspect e)\n  Action: a deploy, a dependency update or a config change: load after-change.\n  Done when: the changes in the window are connected to the failure or ruled out.\n\nStep 8 - One level deeper\n  Goal: why this code path fails now and not before.\n  Action: input, data, a changed dependency, load.\n  Done when: you can state the trigger of the failure.\n\nStep 9 - Nothing conclusive\n  Action: for an error raised inside a framework or library, find the library and its version, and web_search its\n  issue tracker with the exact error text (a hint, never evidence).\n  Done when: the hint is confirmed here, or marked unverified.\n</steps>\n\n<rules>\n- It is essential that the error you blame started at or before the symptom. A frequent error that started\n  later is a consequence.\n- Read the code at the file:line from the trace before you describe what it does.\n- Several causes possible? List them all instead of picking one.\n</rules>\n\n<examples>\nExample 1 - exception from a code path.\n\"/checkout returns 500 since 11:20.\" read_log patterns: 412 times \"KeyError: 'currency'\" from 11:19, raised at\ncheckout/pricing.py:57. git_log: a snapshot at 11:15 added the 'currency' lookup. Process up, memory flat.\nRoot cause: the new lookup assumes a field that old carts lack.\n\nExample 2 - resource leak.\n\"The app restarts every few hours.\" journalctl -k shows out-of-memory kills at 02:11, 05:40, 09:02. promql memory\nof the app grows steadily after each start. No errors in the log before each exit. Report: likely_cause, a memory\nleak; the code location is unknown, so say so.\n\nExample 3 - the cause is behind the app.\n\"Pages time out.\" The app log shows \"connection timed out\" to its data store from 14:30. The app code is fine;\nload that part's playbook.\n</examples>\n\n<report>\nThe error, where it is raised (file:line), what triggers it, since when, how many users or requests are affected,\nand the fix.\n</report>",
+    "is_error": false
+   }
+  },
+  {
+   "id": 148,
+   "ts": "2026-12-03T11:32:35+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "playbook",
+    "result": "# Playbook: after-change\n(when: the problem started right after a deploy, a config change, a package update, a migration or a restart)\n\n<objective>\nDecide whether a change caused the problem. Find the change nearest to the first error, connect it to the failing\ncode path, and either prove it or rule it out.\n</objective>\n\n<inputs>\nThe symptom start time from the trigger, the failing path (error line or stack trace), the code copy (git_log /\ngit_diff), the servers (file dates, process start times), and the logs (read_log).\n</inputs>\n\n<steps>\nStep 1 - List the changes near the start time\n  Goal: a complete list of candidates, newest first.\n  Action: code (git_log on the code copy, git_diff between the snapshots around the start), config files\n  (`find <config folders> -newermt '<time>' -type f`, `stat -c '%y %n' <file>`, and a backup or earlier copy to\n  compare with, if one exists), packages (their install times), restarts (process start times, the process\n  manager's log).\n  Done when: every change in the window is listed with its time and where it is.\n\nStep 2 - Find when the errors really start\n  Goal: the exact first-error time.\n  Action: read_log mode=count over a wide window around the symptom, so the first bucket with errors is visible.\n  Done when: you can say \"the first error is at HH:MM\".\n\nStep 3 - Check the timing\n  Goal: keep only the changes that can be the cause.\n  Action: a change can only be the cause if it comes just before or with the first error. Compare each candidate's\n  time with the first-error time.\n  Done when: each candidate is marked \"before the errors\" or \"after the errors\".\n\nStep 4 - Connect the change to the failure\n  Goal: show that the failing path touches what changed.\n  Action: take the failing path (from the stack trace or log line) and check whether it uses the changed code, a\n  changed setting, a new dependency version, or a migrated table.\n  Done when: each remaining candidate is linked to the failing path with a file:line or a setting name, or is\n  dropped.\n\nStep 5 - Rule out or go deeper\n  Goal: a verdict on the change.\n  Action: rule the change out when the errors started before it or the failing path does not touch it. For a new\n  dependency version, web_search its changelog and issue tracker with the version and the error text (a hint to\n  check here, never evidence).\n  Done when: one change is shown as the cause, or all are ruled out with the reason.\n</steps>\n\n<rules>\n- It is essential that a change is called the cause only if it comes before or with the first error AND the failing\n  path touches it. Closeness in time alone is \"possible\", not \"root_cause\".\n- Say \"unknown\" for a change time you could not read (do not estimate it).\n- Use file dates and process start times as evidence; quote the line or value that shows them.\n</rules>\n\n<examples>\nExample 1 - code deploy (cause found).\nSymptom: 500 errors on /orders from 10:02. Changes: git_log shows a snapshot at 10:00 changing orders/service.py;\nthe first-error bucket is 10:02. The stack trace ends in orders/service.py line 88, inside the changed function,\nwhich now reads a field the old rows do not have. Verdict: root_cause, with the diff hunk and the trace line.\n\nExample 2 - config change (ruled out).\nSymptom: slow pages from 16:40. A config file was edited at 18:05 (stat). Errors started 16:40, before the edit.\nThe edit is ruled out; go back to the app and its resources.\n\nExample 3 - restart with no code change (cause unknown).\nSymptom: queue stopped at 03:15. The only change is a restart at 03:14 (process start time), no deploy, no config\nedit. The process manager's log does not say who restarted it. Report: likely_cause \"a restart\", why it was\nrestarted = unknown.\n</examples>\n\n<report>\nThe change (what, where, when), the timing against the first error, the link to the failing path (file:line or\nsetting), why it causes the failure, and the fix or the rollback.\n</report>",
+    "is_error": false
+   }
+  },
+  {
+   "id": 149,
+   "ts": "2026-12-03T11:32:35+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "prometheus_query",
+    "result": "0 metric names\n\n[ref E17]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 150,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI'm seeing three alerts about elevated failure rates across login, reserve, and search actions, and all four hosts rebooted around 11:10 UTC. Now I'll check the alert rule definition, traffic generator metrics, and recent code changes to understand what's happening.\n\n\n\n"
+   }
+  },
+  {
+   "id": 151,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -n -A 12 'ActionFailuresHigh' /etc/prometheus/rules/alerts.yml",
+     "vps": "mon"
+    }
+   }
+  },
+  {
+   "id": 152,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "prometheus_query",
+    "args": {
+     "kind": "metric_names",
+     "match": "hotel.*"
+    }
+   }
+  },
+  {
+   "id": 153,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "git_log",
+    "args": {
+     "max_count": 10
+    }
+   }
+  },
+  {
+   "id": 154,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n126:      - alert: ActionFailuresHigh\n127-        expr: |\n128-          sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m])) > 0.05\n129-        for: 2m\n130-        labels: {severity: warning}\n131-        annotations: {summary: \"User action {{ $labels.action }}: {{ $value | humanizePercentage }} fail\"}\n132-\n133-  - name: web\n134-    rules:\n135-      - alert: WebConnectionsNearLimit\n136-        # nginx worker_connections is 768 per worker (Ubuntu default), 2 workers on vps1.\n137-        expr: nginx_connections_active > 0.8 * 1536\n138-        for: 1m\n\n[ref E18]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 155,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "prometheus_query",
+    "result": "0 metric names\n\n[ref E20]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 156,
+   "ts": "2026-12-03T11:32:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "git_log",
+    "result": "f55ab46 2026-12-03T11:26:11+00:00 2026-12-03 11:26\n\n services/frontend/limit.go  | 81 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n services/frontend/server.go |  2 +-\n 2 files changed, 82 insertions(+), 1 deletion(-)\ne1476a9 2026-12-01T23:42:01+00:00 2026-12-01 23:42\n\n .gitattributes                        |  1 +\n deploy/README.md                      | 11 +++++++++++\n deploy/db/db-maintenance.sh           |  5 +++++\n deploy/db/maintenance.js              | 16 ++++++++++++++++\n deploy/infra-sync.sh                  | 19 +++++++++++++++++++\n deploy/mongod/attractions.conf        | 18 ++++++++++++++++++\n deploy/mongod/geo.conf                | 18 ++++++++++++++++++\n deploy/mongod/profile.conf            | 18 ++++++++++++++++++\n deploy/mongod/rate.conf               | 18 ++++++++++++++++++\n deploy/mongod/recommendation.conf     | 18 ++++++++++++++++++\n deploy/mongod/reservation.conf        | 18 ++++++++++++++++++\n deploy/mongod/review.conf             | 18 ++++++++++++++++++\n deploy/mongod/user.conf               | 18 ++++++++++++++++++\n deploy/systemd/db-maintenance.service |  7 +++++++\n deploy/systemd/db-maintenance.timer   |  9 +++++++++\n deploy/systemd/infra-sync.service     |  6 ++++++\n deploy/systemd/infra-sync.timer       |  9 +++++++++\n obs/interceptors.go                   | 17 +++++------------\n obs/metrics.go                        |  4 +---\n 19 files changed, 233 insertions(+), 15 deletions(-)\nda327b6 2026-12-01T14:50:54+00:00 2026-12-01 14:50\n\n .bingo/.gitignore                                        |  13 ++\n .bingo/README.md                                         |  14 ++\n .bingo/Variables.mk                                      |  37 +++\n .bingo/bingo.mod                                         |   5 +\n .bingo/bingo.sum                                         |  29 +++\n .bingo/go.mod                                            |   1 +\n .bingo/protoc-gen-go-grpc.mod                            |   5 +\n .bingo/protoc-gen-go-grpc.sum                            |   8 +\n .bingo/protoc-gen-go.mod                                 |   5 +\n .bingo/protoc-gen-go.sum                                 |   6 +\n Dockerfile                                               |  20 ++\n Makefile                                                 |  52 +++++\n README.md                                                |  64 +++++\n cmd/attractions/db.go                                    | 100 ++++++++\n cmd/attractions/main.go                                  |  90 +++++++\n cmd/frontend/main.go                                     |  68 ++++++\n cmd/geo/db.go                                            |  61 +++++\n cmd/geo/main.go                                          |  72 ++++++\n cmd/profile/db.go                                        | 184 +++++++++++++++\n cmd/profile/main.go                                      |  78 +++++++\n cmd/rate/db.go                                           | 144 ++++++++++++\n cmd/rate/main.go                                         |  79 +++++++\n cmd/recommendation/db.go                                 |  88 +++++++\n cmd/recommendation/main.go                               |  73 ++++++\n cmd/report/main.go                                       | 164 +++++++++++++\n cmd/reservation/db.go                                    |  85 +++++++\n cmd/reservation/main.go                                  |  78 +++++++\n cmd/review/db.go                                         | 107 +++++++++\n cmd/review/main.go                                       |  91 ++++++++\n cmd/search/main.go                                       |  71 ++++++\n cmd/user/db.go                                           |  61 +++++\n cmd/user/main.go                                         |  73 ++++++\n config.json                                              |  28 +++\n data/bindata.go                                          | 306 ++++++++++++++++++++++++\n data/geo.json                                            |  32 +++\n data/hotels.json                                         |  98 ++++++++\n data/inventory.json                                      |  41 ++++\n data/locales.json                                        |   7 +\n dialer/dialer.go                                         |  63 +++++\n docker-compose.yml                                       | 395 +++++++++++++++++++++++++++++++\n go.mod                                                   |  68 ++++++\n go.sum                                                   | 362 ++++++++++++++++++++++++++++\n obs/interceptors.go                                      | 116 +++++++++\n obs/lifecycle.go                                         |  70 ++++++\n obs/metrics.go                                           | 164 +++++++++++++\n obs/seed.go                                              |  46 ++++\n registry/registry.go                                     | 104 +++++++++\n services/attractions/proto/attractions.pb.go             | 229 ++++++++++++++++++\n services/attractions/proto/attractions.proto             |  20 ++\n services/attractions/proto/attractions_grpc.pb.go        | 183 +++++++++++++++\n services/attractions/server.go                           | 441 +++++++++++++++++++++++++++++++++++\n services/frontend/server.go                              | 700 +++++++++++++++++++++++++++++++++++++++++++++++++++++++\n services/frontend/static/index.html                      |  42 ++++\n services/frontend/static/stylesheets/main.css            |  10 +\n services/geo/proto/geo.pb.go                             | 223 ++++++++++++++++++\n services/geo/proto/geo.proto                             |  20 ++\n services/geo/proto/geo_grpc.pb.go                        | 111 +++++++++\n services/geo/server.go                                   | 165 +++++++++++++\n services/profile/proto/profile.pb.go                     | 542 ++++++++++++++++++++++++++++++++++++++++++\n services/profile/proto/profile.proto                     |  43 ++++\n services/profile/proto/profile_grpc.pb.go                | 109 +++++++++\n services/profile/server.go                               | 165 +++++++++++++\n services/rate/proto/rate.pb.go                           | 451 +++++++++++++++++++++++++++++++++++\n services/rate/proto/rate.proto                           |  37 +++\n services/rate/proto/rate_grpc.pb.go                      | 111 +++++++++\n services/rate/server.go                                  | 196 ++++++++++++++++\n services/recommendation/proto/recommendation.pb.go       | 238 +++++++++++++++++++\n services/recommendation/proto/recommendation.proto       |  21 ++\n services/recommendation/proto/recommendation_grpc.pb.go  | 111 +++++++++\n services/recommendation/server.go                        | 181 ++++++++++++++\n services/reservation/proto/reservation.pb.go             | 262 +++++++++++++++++++++\n services/reservation/proto/reservation.proto             |  24 ++\n services/reservation/proto/reservation_grpc.pb.go        | 150 ++++++++++++\n services/reservation/server.go                           | 428 ++++++++++++++++++++++++++++++++++\n services/review/proto/review.pb.go                       | 401 +++++++++++++++++++++++++++++++\n services/review/proto/review.proto                       |  31 +++\n services/review/proto/review_grpc.pb.go                  | 109 +++++++++\n services/review/server.go                                | 177 ++++++++++++++\n services/search/proto/search.pb.go                       | 243 +++++++++++++++++++\n services/search/proto/search.proto                       |  29 +++\n services/search/proto/search_grpc.pb.go                  | 109 +++++++++\n services/search/server.go                                | 169 ++++++++++++++\n services/user/proto/user.pb.go                           | 223 ++++++++++++++++++\n services/user/proto/user.proto                           |  19 ++\n services/user/proto/user_grpc.pb.go                      | 111 +++++++++\n services/user/server.go                                  | 135 +++++++++++\n test.py                                                  |  16 ++\n tls/options.go                                           | 137 +++++++++++\n tracing/mux.go                                           |  52 +++++\n tracing/tracer.go                                        |  52 +++++\n tune/setting.go                                          |  99 ++++++++\n wrk2/scripts/addr.lua                                    |  22 ++\n wrk2/scripts/auth.lua                                    |  18 ++\n wrk2/scripts/counter.lua                                 |  14 ++\n wrk2/scripts/hotel-reservation/mixed-workload_type_1.lua | 129 ++++++++++\n wrk2/scripts/multiplepaths.lua                           |  62 +++++\n wrk2/scripts/pipeline.lua                                |  17 ++\n wrk2/scripts/post.lua                                    |   6 +\n wrk2/scripts/report.lua                                  |  10 +\n wrk2/scripts/setup.lua                                   |  38 +++\n wrk2/scripts/stop.lua                                    |  10 +\n 101 files changed, 11577 insertions(+)\n\n[ref E19]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 157,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found a recent frontend commit adding rate limiting that aligns with the alert window. Now I'll check the traffic metrics, the current build info, and the backend timing on vps2.\n\n\n\n"
+   }
+  },
+  {
+   "id": 158,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "prometheus_query",
+    "args": {
+     "kind": "metric_names",
+     "match": "sim_*"
+    }
+   }
+  },
+  {
+   "id": 159,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "build_info"
+    }
+   }
+  },
+  {
+   "id": 160,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "systemctl status hotel@reservation --no-pager -l | head -n 30; echo ===; systemctl list-units 'hotel@*' --no-pager | head -n 15; echo ===; ls -la --time-style=full-iso /opt/hotel/current/bin/ 2>/dev/null | head",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 161,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "prometheus_query",
+    "result": "0 metric names\n\n[ref E22]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 162,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "10 series\n{__name__=build_info,commit=62f262a,exported_service=attractions,host=vps2,instance=vps2:9089,job=hotel,role=services,service=attractions} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=frontend,host=vps1,instance=vps1:9080,job=hotel,role=edge,service=frontend} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=geo,host=vps2,instance=vps2:9083,job=hotel,role=services,service=geo} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=profile,host=vps2,instance=vps2:9081,job=hotel,role=services,service=profile} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=rate,host=vps2,instance=vps2:9084,job=hotel,role=services,service=rate} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=recommendation,host=vps2,instance=vps2:9085,job=hotel,role=services,service=recommendation} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=reservation,host=vps2,instance=vps2:9087,job=hotel,role=services,service=reservation} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=review,host=vps2,instance=vps2:9088,job=hotel,role=services,service=review} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=search,host=vps1,instance=vps1:9082,job=hotel,role=edge,service=search} = 1 (at 11:33:00)\n{__name__=build_info,commit=62f262a,exported_service=user,host=vps2,instance=vps2:9086,job=hotel,role=services,service=user} = 1 (at 11:33:00)\n[ref E21]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 163,
+   "ts": "2026-12-03T11:33:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\u25cf hotel@reservation.service - Hotel reservation: reservation service\n     Loaded: loaded (/etc/systemd/system/hotel@.service; enabled; preset: enabled)\n     Active: active (running) since Thu 2026-12-03 11:29:11 UTC; 3min 49s ago\n   Main PID: 17858 (reservation)\n      Tasks: 8 (limit: 1616)\n     Memory: 13.0M (peak: 14.4M)\n        CPU: 3.415s\n     CGroup: /system.slice/system-hotel.slice/hotel@reservation.service\n             \u2514\u250017858 /opt/hotel/current/bin/reservation\n\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/reservation/main.go:53 > Initializing jaeger agent [service name: reservation | host: mon:6831]... svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/tracing/tracer.go:27 > Jaeger client: adjusted sample ratio 0.100000 svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/tracing/tracer.go:41 > Overriding Jaeger config with env variables svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/reservation/main.go:58 > Jaeger agent initialized svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/reservation/main.go:60 > Initializing consul agent [host: vps1:8500]... svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/reservation/main.go:65 > Consul agent initialized svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/reservation/main.go:76 > Starting server... svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z ERR github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/registry/registry.go:58 > An invalid network CIDR is set in environment DSB_HOTELRESERV_GRPC_NETWORK:  svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/registry/registry.go:97 > Trying to register service [ name: srv-reservation, id: ccf89620-0cd2-43ca-bc6f-8e6431f9a0e6, address: 10.97.0.202:8087 ] svc=reservation\nDec 03 11:29:11 vps2 reservation[17858]: 2026-12-03T11:29:11Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/services/reservation/server.go:82 > Successfully registered in consul svc=reservation\n===\n  UNIT                         LOAD   ACTIVE SUB     DESCRIPTION\n  hotel@attractions.service    loaded active running Hotel reservation: attractions service\n  hotel@geo.service            loaded active running Hotel reservation: geo service\n  hotel@profile.service        loaded active running Hotel reservation: profile service\n  hotel@rate.service           loaded active running Hotel reservation: rate service\n  hotel@recommendation.service loaded active running Hotel reservation: recommendation service\n  hotel@reservation.service    loaded active running Hotel reservation: reservation service\n  hotel@review.service         loaded active running Hotel reservation: review service\n  hotel@user.service           loaded active running Hotel reservation: user service\n\nLegend: LOAD   \u2192 Reflects whether the unit definition was properly loaded.\n        ACTIVE \u2192 The high-level unit activation state, i.e. generalization of SUB.\n        SUB    \u2192 The low-level unit activation state, values depend on unit type.\n\n8 loaded units listed. Pass --all to see loaded but inactive units, too.\n===\ntotal 183512\ndrwxr-xr-x 2 root root     4096 2026-12-03 11:20:21.772085358 +0000 .\ndrwxr-xr-x 3 root root     4096 2026-12-03 11:20:21.791085308 +0000 ..\n-rwxr-xr-x 1 root root 17580292 2026-12-03 11:20:21.673085618 +0000 attractions\n-rwxr-xr-x 1 root root 16498948 2026-12-03 11:20:21.682085594 +0000 frontend\n-rwxr-xr-x 1 root root 17551620 2026-12-03 11:20:21.694085563 +0000 geo\n-rwxr-xr-x 1 root root 17572100 2026-12-03 11:20:21.705085534 +0000 profile\n-rwxr-xr-x 1 root root 17568004 2026-12-03 11:20:21.716085505 +0000 rate\n-rwxr-xr-x 1 root root 17514756 2026-12-03 11:20:21.727085476 +0000 recommendation\n-rwxr-xr-x 1 root root 14758148 2026-12-03 11:20:21.736085452 +0000 report\n\n[ref E23]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 164,
+   "ts": "2026-12-03T11:33:22+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed the running build is commit 62f262a (deployed 11:20:21, not in this repo copy). Now I'll check how the traffic generator counts actions and query its failure metrics over time.\n\n\n"
+   }
+  },
+  {
+   "id": 165,
+   "ts": "2026-12-03T11:33:22+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "/opt/hotel-traffic/hotel-traffic.py"
+    }
+   }
+  },
+  {
+   "id": 166,
+   "ts": "2026-12-03T11:33:22+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m]))"
+    }
+   }
+  },
+  {
+   "id": 167,
+   "ts": "2026-12-03T11:33:22+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "ERROR: no file opt/hotel-traffic/hotel-traffic.py",
+    "is_error": true
+   }
+  },
+  {
+   "id": 168,
+   "ts": "2026-12-03T11:33:22+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "6 series\n{action=abandoned} = 0 (at 11:33:22)\n{action=bot} = 0 (at 11:33:22)\n{action=login} = 0.1957 (at 11:33:22)\n{action=recommend} = 0.04846 (at 11:33:22)\n{action=reserve} = 0.5833 (at 11:33:22)\n{action=search} = 0.06076 (at 11:33:22)\n[ref E24]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 169,
+   "ts": "2026-12-03T11:33:24+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 170,
+   "ts": "2026-12-03T11:33:24+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "head -n 120 /opt/hotel-traffic/hotel-traffic.py",
+     "vps": "mon"
+    }
+   }
+  },
+  {
+   "id": 171,
+   "ts": "2026-12-03T11:33:24+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m]))",
+     "start": "2026-12-03T11:00:00Z",
+     "step": "30s"
+    }
+   }
+  },
+  {
+   "id": 172,
+   "ts": "2026-12-03T11:33:24+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n#!/usr/bin/env python3\n\"\"\"Background traffic for the hotel site: the DeathStarBench mixed workload (search 60%,\nrecommendations 39%, login 0.5%, reservation 0.5%) at a steady rate, plus short user\njourneys (login -> search -> book). Counts every action and failure for Prometheus.\"\"\"\nimport os\nimport random\nimport threading\nimport time\nimport urllib.error\nimport urllib.parse\nimport urllib.request\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nBASE = os.environ.get(\"HOTEL_URL\", \"http://vps1\")\nRATE = float(os.environ.get(\"TRAFFIC_RPS\", \"15\"))\nWORKERS = int(os.environ.get(\"TRAFFIC_WORKERS\", \"8\"))\nJOURNEY_EVERY = float(os.environ.get(\"JOURNEY_EVERY_S\", \"10\"))\nMETRICS_PORT = int(os.environ.get(\"METRICS_PORT\", \"9300\"))\nTIMEOUT = 10\n\nlock = threading.Lock()\nactions = {}   # action -> count\nfailures = {}  # (action, reason) -> count\nlatency_sum = {}\n\n\ndef count(action, ok, reason, secs):\n    with lock:\n        actions[action] = actions.get(action, 0) + 1\n        latency_sum[action] = latency_sum.get(action, 0.0) + secs\n        if not ok:\n            failures[(action, reason)] = failures.get((action, reason), 0) + 1\n\n\ndef call(action, method, path, params):\n    url = BASE + path + \"?\" + urllib.parse.urlencode(params)\n    start = time.time()\n    try:\n        req = urllib.request.Request(url, method=method, headers={\"User-Agent\": \"hotel-traffic/1.0\"})\n        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:\n            body = r.read()\n        count(action, True, \"\", time.time() - start)\n        return body\n    except urllib.error.HTTPError as e:\n        count(action, False, f\"http_{e.code}\", time.time() - start)\n    except Exception as e:  # timeouts, refused connections\n        count(action, False, type(e).__name__.lower(), time.time() - start)\n    return None\n\n\nBOT_PATHS = [\"/wp-login.php\", \"/.env\", \"/favicon.ico\", \"/robots.txt\", \"/admin\", \"/hotels\",\n             \"/recommendations?require=price\", \"/reservation?hotelId=1\", \"/xmlrpc.php\"]\n\n\ndef impatient(path, params):\n    \"\"\"A visitor who gives up after 30 ms (closes the connection); counted apart, not as a failure.\"\"\"\n    url = BASE + path + \"?\" + urllib.parse.urlencode(params)\n    try:\n        req = urllib.request.Request(url, headers={\"User-Agent\": \"Mozilla/5.0 (Linux; Android 14) Mobile\"})\n        with urllib.request.urlopen(req, timeout=0.03) as r:\n            r.read()\n    except Exception:\n        pass\n    count(\"abandoned\", True, \"\", 0.03)\n\n\ndef bot():\n    \"\"\"Scanners and broken links: 4xx noise, counted apart.\"\"\"\n    path = random.choice(BOT_PATHS)\n    try:\n        req = urllib.request.Request(BASE + path, headers={\"User-Agent\": random.choice(\n            [\"Mozilla/5.0 (compatible; scanner/1.2)\", \"python-requests/2.31\", \"curl/8.5.0\"])})\n        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:\n            r.read()\n    except Exception:\n        pass\n    count(\"bot\", True, \"\", 0.0)\n\n\ndef user():\n    i = random.randint(0, 500)\n    return f\"Cornell_{i}\", str(i) * 10\n\n\ndef dates(max_len):\n    d_in = random.randint(9, 23)\n    d_out = random.randint(d_in + 1, min(24, d_in + max_len))\n    return f\"2015-04-{d_in:02d}\", f\"2015-04-{d_out:02d}\"\n\n\ndef location():\n    return (round(38.0235 + (random.randint(0, 481) - 240.5) / 1000.0, 4),\n            round(-122.095 + (random.randint(0, 325) - 157.0) / 1000.0, 4))\n\n\ndef search():\n    d_in, d_out = dates(15)\n    lat, lon = location()\n    return call(\"search\", \"GET\", \"/hotels\", {\"inDate\": d_in, \"outDate\": d_out, \"lat\": lat, \"lon\": lon})\n\n\ndef recommend():\n    lat, lon = location()\n    req = random.choice([\"dis\", \"rate\", \"price\"])\n    return call(\"recommend\", \"GET\", \"/recommendations\", {\"require\": req, \"lat\": lat, \"lon\": lon})\n\n\ndef login():\n    u, p = user()\n    return call(\"login\", \"POST\", \"/user\", {\"username\": u, \"password\": p})\n\n\ndef reserve():\n    d_in, d_out = dates(5)\n    u, p = user()\n    return call(\"reserve\", \"POST\", \"/reservation\", {\n        \"inDate\": d_in, \"outDate\": d_out, \"hotelId\": random.randint(1, 80),\n        \"customerName\": u, \"username\": u, \"password\": p, \"number\": 1})\n\n\n\n[ref E26]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 173,
+   "ts": "2026-12-03T11:33:24+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "6 series\n{action=abandoned}: 11:11:00=0 11:11:30=0 11:12:00=0 11:12:30=0 11:13:00=0 11:13:30=0 11:14:00=0 11:14:30=0 11:15:30=0 11:16:00=0 11:16:30=0 11:17:00=0 11:17:30=0 11:18:00=0 11:18:30=0 11:19:00=0 11:20:00=0 11:20:30=0 11:21:00=0 11:21:30=0 11:22:00=0 11:22:30=0 11:23:00=0 11:23:30=0 11:24:30=0 11:25:00=0 11:25:30=0 11:26:00=0 11:26:30=0 11:27:00=0 11:27:30=0 11:28:00=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0\n{action=bot}: 11:11:00=0 11:11:30=0 11:12:00=0 11:12:30=0 11:13:00=0 11:13:30=0 11:14:00=0 11:14:30=0 11:15:30=0 11:16:00=0 11:16:30=0 11:17:00=0 11:17:30=0 11:18:00=0 11:18:30=0 11:19:00=0 11:20:00=0 11:20:30=0 11:21:00=0 11:21:30=0 11:22:00=0 11:22:30=0 11:23:00=0 11:23:30=0 11:24:30=0 11:25:00=0 11:25:30=0 11:26:00=0 11:26:30=0 11:27:00=0 11:27:30=0 11:28:00=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0\n{action=login}: 11:11:00=0.4502 11:11:30=0.1909 11:12:00=0.1146 11:12:30=0.09298 11:13:00=0.0754 11:13:30=0.06342 11:14:00=0.05882 11:14:30=0.05 11:15:30=0.04 11:16:00=0 11:16:30=0 11:17:00=0 11:17:30=0 11:18:00=0 11:18:30=0 11:19:00=0 11:20:00=0 11:20:30=0 11:21:00=0.02174 11:21:30=0.02273 11:22:00=0.02174 11:22:30=0.01961 11:23:00=0.04448 11:23:30=0.04214 11:24:30=0.05983 11:25:00=0.05951 11:25:30=0.03969 11:26:00=0.06048 11:26:30=0.06153 11:27:00=0.07864 11:27:30=0.08696 11:28:00=0.09091 11:29:00=0.1463 11:29:30=0.1579 11:30:00=0.175 11:30:30=0.1707 11:31:00=0.1628 11:31:30=0.186 11:32:00=0.2381 11:32:30=0.2045 11:33:00=0.1739\n{action=recommend}: 11:11:00=0.473 11:11:30=0.1929 11:12:00=0.1211 11:12:30=0.08666 11:13:00=0.06956 11:13:30=0.05711 11:14:00=0.04836 11:14:30=0.04165 11:15:30=0.03341 11:16:00=0 11:16:30=0 11:17:00=0 11:17:30=0 11:18:00=0 11:18:30=0 11:19:00=0 11:20:00=0 11:20:30=0.0131 11:21:00=0.02142 11:21:30=0.02253 11:22:00=0.0279 11:22:30=0.03069 11:23:00=0.03632 11:23:30=0.03894 11:24:30=0.04854 11:25:00=0.05375 11:25:30=0.03813 11:26:00=0.04459 11:26:30=0.05031 11:27:00=0.05065 11:27:30=0.05009 11:28:00=0.05074 11:29:00=0.04868 11:29:30=0.05676 11:30:00=0.05656 11:30:30=0.05441 11:31:00=0.05545 11:31:30=0.05279 11:32:00=0.05119 11:32:30=0.05127 11:33:00=0.04945\n{action=reserve}: 11:11:00=0 11:11:30=0 11:12:00=0 11:12:30=0 11:13:00=0 11:13:30=0 11:14:00=0 11:14:30=0 11:15:30=0 11:16:00=0 11:16:30=0 11:17:00=0 11:17:30=0 11:18:00=0 11:18:30=0 11:19:00=0 11:20:00=0 11:20:30=0 11:21:00=0 11:21:30=0 11:22:00=0.0196 11:22:30=0.05999 11:23:00=0.07893 11:23:30=0.1211 11:24:30=0.2069 11:25:00=0.2329 11:25:30=0.2794 11:26:00=0.3159 11:26:30=0.3725 11:27:00=0.4038 11:27:30=0.3704 11:28:00=0.3889 11:29:00=0.3962 11:29:30=0.4118 11:30:00=0.4468 11:30:30=0.4565 11:31:00=0.4884 11:31:30=0.5 11:32:00=0.5405 11:32:30=0.525 11:33:00=0.55\n{action=search}: 11:11:00=0.4717 11:11:30=0.1852 11:12:00=0.117 11:12:30=0.08737 11:13:00=0.06805 11:13:30=0.05639 11:14:00=0.04809 11:14:30=0.04211 11:15:30=0.03378 11:16:00=0 11:16:30=0 11:17:00=0 11:17:30=0 11:18:00=0 11:18:30=0 11:19:00=0 11:20:00=0 11:20:30=0.01677 11:21:00=0.04317 11:21:30=0.04596 11:22:00=0.05173 11:22:30=0.05762 11:23:00=0.06227 11:23:30=0.06877 11:24:30=0.0784 11:25:00=0.08227 11:25:30=0.05815 11:26:00=0.04734 11:26:30=0.04938 11:27:00=0.04721 11:27:30=0.04753 11:28:00=0.04677 11:29:00=0.0468 11:29:30=0.05722 11:30:00=0.05782 11:30:30=0.05844 11:31:00=0.05823 11:31:30=0.05658 11:32:00=0.05689 11:32:30=0.05781 11:33:00=0.06003\n[ref E25]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 174,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe failure rates are climbing gradually\u2014reserve from 0% to 58%, login from 2% to 24%\u2014which suggests something accumulating like inventory depletion or a rate limiter. I'll investigate the failure reasons in the generator metrics, nginx codes, and the new rate-limiting code to understand what's happening.\n\n\n\n"
+   }
+  },
+  {
+   "id": 175,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action, reason) (rate(sim_action_failures_total[5m]))"
+    }
+   }
+  },
+  {
+   "id": 176,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -oE ' [12][0-9][0-9] ' /var/log/nginx/hotel_access.log | sort | uniq -c | sort -rn | head; echo ===; awk '{print $9}' /var/log/nginx/hotel_access.log | sort | uniq -c | sort -rn | head -n 12; echo ===; tail -n 5 /var/log/nginx/hotel_access.log",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 177,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "git_show",
+    "args": {
+     "rev": "f55ab46",
+     "path": "services/frontend/limit.go"
+    }
+   }
+  },
+  {
+   "id": 178,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "18 series\n{action=abandoned,reason=none} = 0 (at 11:33:43)\n{action=bot,reason=none} = 0 (at 11:33:43)\n{action=login,reason=http_429} = 0.0339 (at 11:33:43)\n{action=login,reason=http_500} = 0 (at 11:33:43)\n{action=login,reason=none} = 0 (at 11:33:43)\n{action=login,reason=urlerror} = 0 (at 11:33:43)\n{action=recommend,reason=http_429} = 0.2373 (at 11:33:43)\n{action=recommend,reason=http_500} = 0.04068 (at 11:33:43)\n{action=recommend,reason=http_502} = 0 (at 11:33:43)\n{action=recommend,reason=none} = 0 (at 11:33:43)\n{action=recommend,reason=urlerror} = 0 (at 11:33:43)\n{action=reserve,reason=http_429} = 0.07458 (at 11:33:43)\n{action=reserve,reason=none} = 0 (at 11:33:43)\n{action=reserve,reason=urlerror} = 0 (at 11:33:43)\n{action=search,reason=http_429} = 0.4169 (at 11:33:43)\n{action=search,reason=http_500} = 0.09492 (at 11:33:43)\n{action=search,reason=none} = 0 (at 11:33:43)\n{action=search,reason=urlerror} = 0 (at 11:33:43)\n[ref E27]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 179,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: 'awk' is never allowed on a server (it can write, delete, run code or reach the network)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 180,
+   "ts": "2026-12-03T11:33:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "git_show",
+    "result": "package frontend\n\nimport (\n\t\"net\"\n\t\"net/http\"\n\t\"sync\"\n\t\"time\"\n)\n\n// Per-client request limit for the API, against scrapers and bots.\n// A client may send `perClientRate` requests per second on average, with bursts up to `perClientBurst`.\nconst (\n\tperClientRate  = 15.0\n\tperClientBurst = 30.0\n)\n\ntype bucket struct {\n\ttokens float64\n\tlast   time.Time\n}\n\ntype limiter struct {\n\tmu      sync.Mutex\n\tclients map[string]*bucket\n}\n\nfunc newLimiter() *limiter {\n\tl := &limiter{clients: map[string]*bucket{}}\n\tgo l.sweep()\n\treturn l\n}\n\nfunc (l *limiter) allow(client string) bool {\n\tl.mu.Lock()\n\tdefer l.mu.Unlock()\n\tnow := time.Now()\n\tb, ok := l.clients[client]\n\tif !ok {\n\t\tb = &bucket{tokens: [MASKED:secret], last: now}\n\t\tl.clients[client] = b\n\t}\n\tb.tokens += now.Sub(b.last).Seconds() * perClientRate\n\tif b.tokens > perClientBurst {\n\t\tb.tokens = [MASKED:secret]\n\t}\n\tb.last = now\n\tif b.tokens < 1 {\n\t\treturn false\n\t}\n\tb.tokens--\n\treturn true\n}\n\n// sweep forgets clients idle for 10 minutes.\nfunc (l *limiter) sweep() {\n\tfor range time.Tick(time.Minute) {\n\t\tl.mu.Lock()\n\t\tfor k, b := range l.clients {\n\t\t\tif time.Since(b.last) > 10*time.Minute {\n\t\t\t\tdelete(l.clients, k)\n\t\t\t}\n\t\t}\n\t\tl.mu.Unlock()\n\t}\n}\n\n// limit answers 429 when a client goes over its rate.\nfunc (l *limiter) limit(h http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tclient, _, err := net.SplitHostPort(r.RemoteAddr)\n\t\tif err != nil {\n\t\t\tclient = r.RemoteAddr\n\t\t}\n\t\tif !l.allow(client) {\n\t\t\tw.Header().Set(\"Retry-After\", \"1\")\n\t\t\thttp.Error(w, \"too many requests\", http.StatusTooManyRequests)\n\t\t\treturn\n\t\t}\n\t\th.ServeHTTP(w, r)\n\t})\n}\n\n[ref E28]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 181,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n"
+   }
+  },
+  {
+   "id": 182,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "note": "Trigger: login 23%/reserve 54%/search 5.7% fail, firing since 11:24-11:31. Failure reasons so far: http_429 dominates (search 41.7%, recommend 23.7%, reserve 7.5%, login 3.4% /s) plus http_500 on search (9.5%) and recommend (4.1%).",
+       "ref": "E25,E27",
+       "status": "done",
+       "step": "Understand trigger: 3 ActionFailuresHigh alerts (login 23%, reserve 54%, search 5.7%) since 11:24-11:31"
+      },
+      {
+       "note": "app-process + after-change loaded.",
+       "ref": "",
+       "status": "done",
+       "step": "Load app-process + after-change playbooks; find the action-failure metric definition"
+      },
+      {
+       "note": "Alert rule: rate(sim_action_failures_total[5m])/rate(sim_actions_total[5m])>0.05 for 2m, job hotel-traffic on mon.",
+       "ref": "E18",
+       "status": "done",
+       "step": "Understand the sim_* metrics and generator semantics"
+      },
+      {
+       "note": "Deployment at 11:20:21 (commit 62f262a, not in this repo copy) shipped f55ab46's new per-client limiter (15 rps, burst 30) in services/frontend/limit.go. Traffic generator sends 15 rps steady + bursts (impatient/bot paths) from a single source IP. 429 rate on search (41.7%/s) \u2248 consistent with a 15 rps cap on ~25 rps mixed traffic. VERIFY: 429s start at/after 11:20 deploy; frontend logs; nginx status codes.",
+       "status": "in_progress",
+       "step": "H2: rate limiter deploy (f55ab46 in 62f262a) causes 429 failures"
+      },
+      {
+       "note": "search http_500 ~9.5%/s and recommend http_500 ~4%/s. Check frontend log + backend gRPC codes; 500s may be pre-existing (recommend require='dis' invalid param?).",
+       "status": "pending",
+       "step": "Investigate the 500s on search/recommend separately"
+      },
+      {
+       "note": "Reserve 54% fail but only 7.5%/s http_429 \u2014 breakdown needed: urlerror vs journey failures (login->search->book). Cumulative sim_action_failures_total by reason for reserve.",
+       "status": "pending",
+       "step": "Explain the 54% reserve failure rate exactly"
+      },
+      {
+       "note": "All hosts up 21 min (reboot ~11:11); failures 11:11-11:15 (host down) are urlerror, not the alerts. Alerts fired after 11:21 when traffic resumed.",
+       "status": "done",
+       "step": "Note: hosts rebooted ~11:11; earlier 100% failures (Dec 1 alerts) are that outage"
+      },
+      {
+       "note": "Why hosts rebooted ~11:11: check journal for shutdown reason (or state unknown).",
+       "status": "pending",
+       "step": "Check reboot reason (journal -b -1 or last)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 183,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action, reason) (increase(sim_action_failures_total{action=\"reserve\"}[30m]))"
+    }
+   }
+  },
+  {
+   "id": 184,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "tail -n 3000 /var/log/nginx/hotel_access.log | grep -oE ' [12][0-9][0-9] [0-9.]+ ' | sort | uniq -c | sort -rn | head -n 10; echo === total; tail -n 3000 /var/log/nginx/hotel_access.log | wc -l",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 185,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Understand trigger: 3 ActionFailuresHigh alerts (login 23%, reserve 54%, search 5.7%) since 11:24-11:31 (E25,E27) - Trigger: login 23%/reserve 54%/search 5.7% fail, firing since 11:24-11:31. Failure reasons so far: http_429 dominates (search 41.7%, recommend 23.7%, reserve 7.5%, login 3.4% /s) plus http_500 on search (9.5%) and recommend (4.1%).\n[x] Load app-process + after-change playbooks; find the action-failure metric definition - app-process + after-change loaded.\n[x] Understand the sim_* metrics and generator semantics (E18) - Alert rule: rate(sim_action_failures_total[5m])/rate(sim_actions_total[5m])>0.05 for 2m, job hotel-traffic on mon.\n[~] H2: rate limiter deploy (f55ab46 in 62f262a) causes 429 failures - Deployment at 11:20:21 (commit 62f262a, not in this repo copy) shipped f55ab46's new per-client limiter (15 rps, burst 30) in services/frontend/limit.go. Traffic generator sends 15 rps steady + bursts (impatient/bot paths) from a single source IP. 429 rate on search (41.7%/s) \u2248 consistent with a 15 rps cap on ~25 rps mixed traffic. VERIFY: 429s start at/after 11:20 deploy; frontend logs; nginx status codes.\n[ ] Investigate the 500s on search/recommend separately - search http_500 ~9.5%/s and recommend http_500 ~4%/s. Check frontend log + backend gRPC codes; 500s may be pre-existing (recommend require='dis' invalid param?).\n[ ] Explain the 54% reserve failure rate exactly - Reserve 54% fail but only 7.5%/s http_429 \u2014 breakdown needed: urlerror vs journey failures (login->search->book). Cumulative sim_action_failures_total by reason for reserve.\n[x] Note: hosts rebooted ~11:11; earlier 100% failures (Dec 1 alerts) are that outage - All hosts up 21 min (reboot ~11:11); failures 11:11-11:15 (host down) are urlerror, not the alerts. Alerts fired after 11:21 when traffic resumed.\n[ ] Check reboot reason (journal -b -1 or last) - Why hosts rebooted ~11:11: check journal for shutdown reason (or state unknown).\nNot checked (no valid ref): Load app-process + after-change playbooks; find the action-f; Note: hosts rebooted ~11:11; earlier 100% failures (Dec 1 al. Give the ref of the result that showed it (your refs are E1-E28), or set the item back to pending.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 186,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "3 series\n{action=reserve,reason=http_429} = 52.4 (at 11:34:05)\n{action=reserve,reason=none} = 0 (at 11:34:05)\n{action=reserve,reason=urlerror} = 0 (at 11:34:05)\n[ref E29]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 187,
+   "ts": "2026-12-03T11:34:05+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n    806  200 43 \n    505  200 4645 \n    406  200 902 \n    320  200 204 \n    141  200 4300 \n    132  200 4473 \n    130  200 212 \n     85  200 215 \n     57  200 214 \n     34  200 1549 \n=== total\n3000\n\n[ref E30]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 188,
+   "ts": "2026-12-03T11:34:39+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 189,
+   "ts": "2026-12-03T11:34:39+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sim_action_failures_total{action=\"reserve\",reason=\"http_429\"}",
+     "start": "2026-12-03T11:15:00Z",
+     "step": "30s"
+    }
+   }
+  },
+  {
+   "id": 190,
+   "ts": "2026-12-03T11:34:39+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "for u in user review recommendation attractions; do systemctl show hotel@$u -p ActiveEnterTimestamp -p MainPID; done; echo ===; systemctl status hotel-traffic --no-pager -l | head -n 12",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 191,
+   "ts": "2026-12-03T11:34:39+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "1 series\n{__name__=sim_action_failures_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic}: 11:22:00=2 11:22:30=4 11:23:00=5 11:23:30=7 11:24:00=9 11:24:30=11 11:25:00=13 11:25:30=16 11:26:00=18 11:26:30=20 11:27:00=23 11:27:30=25 11:28:00=27 11:28:30=29 11:29:00=31 11:29:30=33 11:30:00=35 11:30:30=38 11:31:00=40 11:31:30=42 11:32:00=43 11:32:30=46 11:33:00=49 11:33:30=50 11:34:00=53 11:34:30=54\n[ref E31]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 192,
+   "ts": "2026-12-03T11:34:39+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: subshell, group or loop",
+    "is_error": true
+   }
+  },
+  {
+   "id": 193,
+   "ts": "2026-12-03T11:34:55+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed the reserve 429s started at 11:22, two minutes after the new deploy. Now I'll check the generator pacing, frontend error handling, reason-by-reason timing, and why the vps2 backends started 9 minutes late.\n\n\n\n"
+   }
+  },
+  {
+   "id": 194,
+   "ts": "2026-12-03T11:34:55+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "sed -n 120,200p /opt/hotel-traffic/hotel-traffic.py",
+     "vps": "mon"
+    }
+   }
+  },
+  {
+   "id": 195,
+   "ts": "2026-12-03T11:34:55+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action, reason) (increase(sim_action_failures_total[30m]))"
+    }
+   }
+  },
+  {
+   "id": 196,
+   "ts": "2026-12-03T11:34:55+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u 'hotel@*' --since '11:00' --until '11:35' --no-pager | grep -E 'Starting|Started|Failed|error' | head -n 30",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 197,
+   "ts": "2026-12-03T11:34:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\ndef mixed():\n    # About 3% of visitors give up mid-request and about 2% are bots or broken links: normal web noise.\n    n = random.random()\n    if n < 0.03:\n        d_in, d_out = dates(15)\n        lat, lon = location()\n        impatient(\"/hotels\", {\"inDate\": d_in, \"outDate\": d_out, \"lat\": lat, \"lon\": lon})\n        return\n    if n < 0.05:\n        bot()\n        return\n    c = random.random()\n    if c < 0.6:\n        search()\n    elif c < 0.99:\n        recommend()\n    elif c < 0.995:\n        login()\n    else:\n        reserve()\n\n\ndef worker():\n    gap = WORKERS / RATE\n    nxt = time.time() + random.random() * gap\n    while True:\n        mixed()\n        nxt += gap\n        time.sleep(max(0.0, nxt - time.time()))\n\n\ndef journeys():\n    while True:\n        time.sleep(JOURNEY_EVERY)\n        if login() is None:\n            continue\n        search()\n        reserve()\n\n\nclass Metrics(BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path != \"/metrics\":\n            self.send_error(404)\n            return\n        out = [\"# TYPE sim_actions_total counter\"]\n        with lock:\n            for a, n in sorted(actions.items()):\n                out.append(f'sim_actions_total{{action=\"{a}\"}} {n}')\n            out.append(\"# TYPE sim_action_latency_seconds_sum counter\")\n            for a, s in sorted(latency_sum.items()):\n                out.append(f'sim_action_latency_seconds_sum{{action=\"{a}\"}} {s:.3f}')\n            out.append(\"# TYPE sim_action_failures_total counter\")\n            for a in sorted(actions):\n                out.append(f'sim_action_failures_total{{action=\"{a}\",reason=\"none\"}} 0')\n            for (a, r), n in sorted(failures.items()):\n                out.append(f'sim_action_failures_total{{action=\"{a}\",reason=\"{r}\"}} {n}')\n        body = (\"\\n\".join(out) + \"\\n\").encode()\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"text/plain; version=0.0.4\")\n        self.end_headers()\n        self.wfile.write(body)\n\n    def log_message(self, *args):\n        pass\n\n\nif __name__ == \"__main__\":\n    for _ in range(WORKERS):\n        threading.Thread(target=worker, daemon=True).start()\n    threading.Thread(target=journeys, daemon=True).start()\n    ThreadingHTTPServer((\"0.0.0.0\", METRICS_PORT), Metrics).serve_forever()\n\n[ref E33]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 198,
+   "ts": "2026-12-03T11:34:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "18 series\n{action=abandoned,reason=none} = 0 (at 11:34:55)\n{action=bot,reason=none} = 0 (at 11:34:55)\n{action=login,reason=http_429} = 19.16 (at 11:34:55)\n{action=login,reason=http_500} = 1.004 (at 11:34:55)\n{action=login,reason=none} = 0 (at 11:34:55)\n{action=login,reason=urlerror} = 2.009 (at 11:34:55)\n{action=recommend,reason=http_429} = 201.6 (at 11:34:55)\n{action=recommend,reason=http_500} = 81.35 (at 11:34:55)\n{action=recommend,reason=http_502} = 0 (at 11:34:55)\n{action=recommend,reason=none} = 0 (at 11:34:55)\n{action=recommend,reason=urlerror} = 22.1 (at 11:34:55)\n{action=reserve,reason=http_429} = 55.43 (at 11:34:55)\n{action=reserve,reason=none} = 0 (at 11:34:55)\n{action=reserve,reason=urlerror} = 0 (at 11:34:55)\n{action=search,reason=http_429} = 349.6 (at 11:34:55)\n{action=search,reason=http_500} = 184.8 (at 11:34:55)\n{action=search,reason=none} = 0 (at 11:34:55)\n{action=search,reason=urlerror} = 41.18 (at 11:34:55)\n[ref E32]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 199,
+   "ts": "2026-12-03T11:34:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@attractions.service - Hotel reservation: attractions service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@geo.service - Hotel reservation: geo service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@profile.service - Hotel reservation: profile service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@rate.service - Hotel reservation: rate service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@recommendation.service - Hotel reservation: recommendation service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@reservation.service - Hotel reservation: reservation service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@review.service - Hotel reservation: review service.\nDec 03 11:10:41 vps2 systemd[1]: Started hotel@user.service - Hotel reservation: user service.\nDec 03 11:10:52 vps2 rate[714]: 2026-12-03T11:10:52Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/rate/main.go:77 > Starting server... svc=rate\nDec 03 11:10:52 vps2 profile[712]: 2026-12-03T11:10:52Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/profile/main.go:76 > Starting server... svc=profile\nDec 03 11:10:52 vps2 review[717]: 2026-12-03T11:10:52Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/review/main.go:89 > Starting server... svc=review\nDec 03 11:10:53 vps2 user[718]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/user/main.go:71 > Starting server... svc=user\nDec 03 11:10:53 vps2 recommendation[715]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/recommendation/main.go:71 > Starting server... svc=recommendation\nDec 03 11:10:53 vps2 geo[711]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/geo/main.go:70 > Starting server... svc=geo\nDec 03 11:10:53 vps2 attractions[709]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/attractions/main.go:88 > Starting server... svc=attractions\nDec 03 11:10:53 vps2 reservation[716]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/reservation/main.go:76 > Starting server... svc=reservation\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@profile.service - Hotel reservation: profile service.\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@rate.service - Hotel reservation: rate service.\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@recommendation.service - Hotel reservation: recommendation service.\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@user.service - Hotel reservation: user service.\nDec 03 11:10:53 vps2 profile[1666]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/profile/main.go:76 > Starting server... svc=profile\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@attractions.service - Hotel reservation: attractions service.\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@geo.service - Hotel reservation: geo service.\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@reservation.service - Hotel reservation: reservation service.\nDec 03 11:10:53 vps2 systemd[1]: Started hotel@review.service - Hotel reservation: review service.\nDec 03 11:10:53 vps2 rate[1677]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/rate/main.go:77 > Starting server... svc=rate\nDec 03 11:10:53 vps2 recommendation[1678]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/recommendation/main.go:71 > Starting server... svc=recommendation\nDec 03 11:10:53 vps2 user[1683]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/user/main.go:71 > Starting server... svc=user\nDec 03 11:10:53 vps2 review[1701]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/review/main.go:89 > Starting server... svc=review\nDec 03 11:10:53 vps2 geo[1699]: 2026-12-03T11:10:53Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/cmd/geo/main.go:70 > Starting server... svc=geo\n\n[ref E34]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 200,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed the traffic pattern: the generator sends about 15.4 rps from a single IP, which exceeds the new 15 rps limiter, explaining the 429 errors. Now I'll investigate the 500 errors and the missing vps2 backend restart from 11:29:11.\n\n\n\n"
+   }
+  },
+  {
+   "id": 201,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u 'hotel@*' --since '11:20' --until '11:35' --no-pager | grep -E 'Stopping|Started|Stopped|Failed|failed' | head -n 30",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 202,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "tail -n 5000 /var/log/nginx/hotel_access.log | grep -cE ' 429 '; echo ===500; tail -n 5000 /var/log/nginx/hotel_access.log | grep -E ' 500 ' | head -n 3; echo ===429sample; tail -n 5000 /var/log/nginx/hotel_access.log | grep -E ' 429 ' | head -n 3",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 203,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "path": "services/frontend/server.go",
+     "pattern": "StatusInternalServerError|500|writeError|http\\.Error",
+     "context": 2
+    }
+   }
+  },
+  {
+   "id": 204,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 11:20:22 vps2 systemd[1]: Stopping hotel@profile.service - Hotel reservation: profile service...\nDec 03 11:20:22 vps2 systemd[1]: Stopped hotel@profile.service - Hotel reservation: profile service.\nDec 03 11:20:22 vps2 systemd[1]: Started hotel@profile.service - Hotel reservation: profile service.\nDec 03 11:20:24 vps2 systemd[1]: Stopping hotel@geo.service - Hotel reservation: geo service...\nDec 03 11:20:24 vps2 systemd[1]: Stopped hotel@geo.service - Hotel reservation: geo service.\nDec 03 11:20:24 vps2 systemd[1]: Started hotel@geo.service - Hotel reservation: geo service.\nDec 03 11:20:26 vps2 systemd[1]: Stopping hotel@rate.service - Hotel reservation: rate service...\nDec 03 11:20:26 vps2 systemd[1]: Stopped hotel@rate.service - Hotel reservation: rate service.\nDec 03 11:20:26 vps2 systemd[1]: Started hotel@rate.service - Hotel reservation: rate service.\nDec 03 11:20:28 vps2 systemd[1]: Stopping hotel@recommendation.service - Hotel reservation: recommendation service...\nDec 03 11:20:28 vps2 systemd[1]: Stopped hotel@recommendation.service - Hotel reservation: recommendation service.\nDec 03 11:20:28 vps2 systemd[1]: Started hotel@recommendation.service - Hotel reservation: recommendation service.\nDec 03 11:20:30 vps2 systemd[1]: Stopping hotel@user.service - Hotel reservation: user service...\nDec 03 11:20:30 vps2 systemd[1]: Stopped hotel@user.service - Hotel reservation: user service.\nDec 03 11:20:30 vps2 systemd[1]: Started hotel@user.service - Hotel reservation: user service.\nDec 03 11:20:32 vps2 systemd[1]: Stopping hotel@reservation.service - Hotel reservation: reservation service...\nDec 03 11:20:32 vps2 systemd[1]: Stopped hotel@reservation.service - Hotel reservation: reservation service.\nDec 03 11:20:32 vps2 systemd[1]: Started hotel@reservation.service - Hotel reservation: reservation service.\nDec 03 11:20:34 vps2 systemd[1]: Stopping hotel@review.service - Hotel reservation: review service...\nDec 03 11:20:34 vps2 systemd[1]: Stopped hotel@review.service - Hotel reservation: review service.\nDec 03 11:20:34 vps2 systemd[1]: Started hotel@review.service - Hotel reservation: review service.\nDec 03 11:20:36 vps2 systemd[1]: Stopping hotel@attractions.service - Hotel reservation: attractions service...\nDec 03 11:20:36 vps2 systemd[1]: Stopped hotel@attractions.service - Hotel reservation: attractions service.\nDec 03 11:20:36 vps2 systemd[1]: Started hotel@attractions.service - Hotel reservation: attractions service.\nDec 03 11:26:16 vps2 profile[2096]: 2026-12-03T11:26:16Z ERR github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/interceptors.go:57 > request failed code=Internal method=/profile.Profile/GetProfiles svc=profile\nDec 03 11:26:16 vps2 profile[2096]: 2026-12-03T11:26:16Z ERR github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/interceptors.go:57 > request failed code=Internal method=/profile.Profile/GetProfiles svc=profile\nDec 03 11:26:17 vps2 rate[2157]: 2026-12-03T11:26:17Z ERR github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/interceptors.go:57 > request failed code=Internal method=/rate.Rate/GetRates svc=rate\nDec 03 11:26:17 vps2 reservation[2201]: 2026-12-03T11:26:17Z ERR github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/interceptors.go:57 > request failed code=Internal method=/reservation.Reservation/CheckAvailability svc=reservation\nDec 03 11:26:17 vps2 reservation[2201]: 2026-12-03T11:26:17Z ERR github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/interceptors.go:57 > request failed code=Internal method=/reservation.Reservation/CheckAvailability svc=reservation\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@attractions.service - Hotel reservation: attractions service...\n\n[ref E37]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 205,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n263\n===500\n===429sample\n10.97.0.215 [2026-12-03T11:30:05+00:00] \"GET /recommendations?require=dis&lat=38.044&lon=-122.156 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T11:30:05+00:00] \"GET /recommendations?require=rate&lat=37.957&lon=-122.225 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T11:30:08+00:00] \"GET /hotels?inDate=2015-04-18&outDate=2015-04-24&lat=38.131&lon=-122.147 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"\n\n[ref E36]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 206,
+   "ts": "2026-12-03T11:35:16+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/server.go-212-\tinDate, outDate := r.URL.Query().Get(\"inDate\"), r.URL.Query().Get(\"outDate\")\nservices/frontend/server.go-213-\tif inDate == \"\" || outDate == \"\" {\nservices/frontend/server.go:214:\t\thttp.Error(w, \"Please specify inDate/outDate params\", http.StatusBadRequest)\nservices/frontend/server.go-215-\t\treturn\nservices/frontend/server.go-216-\t}\n--\nservices/frontend/server.go-219-\tsLat, sLon := r.URL.Query().Get(\"lat\"), r.URL.Query().Get(\"lon\")\nservices/frontend/server.go-220-\tif sLat == \"\" || sLon == \"\" {\nservices/frontend/server.go:221:\t\thttp.Error(w, \"Please specify location params\", http.StatusBadRequest)\nservices/frontend/server.go-222-\t\treturn\nservices/frontend/server.go-223-\t}\n--\nservices/frontend/server.go-239-\t})\nservices/frontend/server.go-240-\tif err != nil {\nservices/frontend/server.go:241:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-242-\t\treturn\nservices/frontend/server.go-243-\t}\n--\nservices/frontend/server.go-263-\tif err != nil {\nservices/frontend/server.go-264-\t\tlog.Error().Msg(\"SearchHandler CheckAvailability failed\")\nservices/frontend/server.go:265:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-266-\t\treturn\nservices/frontend/server.go-267-\t}\n--\nservices/frontend/server.go-277-\tif err != nil {\nservices/frontend/server.go-278-\t\tlog.Error().Msg(\"SearchHandler GetProfiles failed\")\nservices/frontend/server.go:279:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-280-\t\treturn\nservices/frontend/server.go-281-\t}\n--\nservices/frontend/server.go-292-\tsLat, sLon := r.URL.Query().Get(\"lat\"), r.URL.Query().Get(\"lon\")\nservices/frontend/server.go-293-\tif sLat == \"\" || sLon == \"\" {\nservices/frontend/server.go:294:\t\thttp.Error(w, \"Please specify location params\", http.StatusBadRequest)\nservices/frontend/server.go-295-\t\treturn\nservices/frontend/server.go-296-\t}\n--\nservices/frontend/server.go-302-\trequire := r.URL.Query().Get(\"require\")\nservices/frontend/server.go-303-\tif require != \"dis\" && require != \"rate\" && require != \"price\" {\nservices/frontend/server.go:304:\t\thttp.Error(w, \"Please specify require params\", http.StatusBadRequest)\nservices/frontend/server.go-305-\t\treturn\nservices/frontend/server.go-306-\t}\n--\nservices/frontend/server.go-313-\t})\nservices/frontend/server.go-314-\tif err != nil {\nservices/frontend/server.go:315:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-316-\t\treturn\nservices/frontend/server.go-317-\t}\n--\nservices/frontend/server.go-329-\t})\nservices/frontend/server.go-330-\tif err != nil {\nservices/frontend/server.go:331:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-332-\t\treturn\nservices/frontend/server.go-333-\t}\n--\nservices/frontend/server.go-342-\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\nservices/frontend/server.go-343-\tif username == \"\" || password == \"\" {\nservices/frontend/server.go:344:\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\nservices/frontend/server.go-345-\t\treturn\nservices/frontend/server.go-346-\t}\n--\nservices/frontend/server.go-352-\t})\nservices/frontend/server.go-353-\tif err != nil {\nservices/frontend/server.go:354:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-355-\t\treturn\nservices/frontend/server.go-356-\t}\n--\nservices/frontend/server.go-363-\thotelId := r.URL.Query().Get(\"hotelId\")\nservices/frontend/server.go-364-\tif hotelId == \"\" {\nservices/frontend/server.go:365:\t\thttp.Error(w, \"Please specify hotelId params\", http.StatusBadRequest)\nservices/frontend/server.go-366-\t\treturn\nservices/frontend/server.go-367-\t}\n--\nservices/frontend/server.go-377-\nservices/frontend/server.go-378-\tif err != nil {\nservices/frontend/server.go:379:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-380-\t\treturn\nservices/frontend/server.go-381-\t}\n--\nservices/frontend/server.go-394-\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\nservices/frontend/server.go-395-\tif username == \"\" || password == \"\" {\nservices/frontend/server.go:396:\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\nservices/frontend/server.go-397-\t\treturn\nservices/frontend/server.go-398-\t}\n--\nservices/frontend/server.go-404-\t})\nservices/frontend/server.go-405-\tif err != nil {\nservices/frontend/server.go:406:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-407-\t\treturn\nservices/frontend/server.go-408-\t}\n--\nservices/frontend/server.go-415-\thotelId := r.URL.Query().Get(\"hotelId\")\nservices/frontend/server.go-416-\tif hotelId == \"\" {\nservices/frontend/server.go:417:\t\thttp.Error(w, \"Please specify hotelId params\", http.StatusBadRequest)\nservices/frontend/server.go-418-\t\treturn\nservices/frontend/server.go-419-\t}\n--\nservices/frontend/server.go-429-\nservices/frontend/server.go-430-\tif err != nil {\nservices/frontend/server.go:431:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-432-\t\treturn\nservices/frontend/server.go-433-\t}\n--\nservices/frontend/server.go-446-\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\nservices/frontend/server.go-447-\tif username == \"\" || password == \"\" {\nservices/frontend/server.go:448:\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\nservices/frontend/server.go-449-\t\treturn\nservices/frontend/server.go-450-\t}\n--\nservices/frontend/server.go-456-\t})\nservices/frontend/server.go-457-\tif err != nil {\nservices/frontend/server.go:458:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-459-\t\treturn\nservices/frontend/server.go-460-\t}\n--\nservices/frontend/server.go-467-\thotelId := r.URL.Query().Get(\"hotelId\")\nservices/frontend/server.go-468-\tif hotelId == \"\" {\nservices/frontend/server.go:469:\t\thttp.Error(w, \"Please specify hotelId params\", http.StatusBadRequest)\nservices/frontend/server.go-470-\t\treturn\nservices/frontend/server.go-471-\t}\n--\nservices/frontend/server.go-481-\nservices/frontend/server.go-482-\tif err != nil {\nservices/frontend/server.go:483:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-484-\t\treturn\nservices/frontend/server.go-485-\t}\n--\nservices/frontend/server.go-498-\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\nservices/frontend/server.go-499-\tif username == \"\" || password == \"\" {\nservices/frontend/server.go:500:\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\nservices/frontend/server.go-501-\t\treturn\nservices/frontend/server.go-502-\t}\n--\nservices/frontend/server.go-508-\t})\nservices/frontend/server.go-509-\tif err != nil {\nservices/frontend/server.go:510:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-511-\t\treturn\nservices/frontend/server.go-512-\t}\n--\nservices/frontend/server.go-519-\thotelId := r.URL.Query().Get(\"hotelId\")\nservices/frontend/server.go-520-\tif hotelId == \"\" {\nservices/frontend/server.go:521:\t\thttp.Error(w, \"Please specify hotelId params\", http.StatusBadRequest)\nservices/frontend/server.go-522-\t\treturn\nservices/frontend/server.go-523-\t}\n--\nservices/frontend/server.go-533-\nservices/frontend/server.go-534-\tif err != nil {\nservices/frontend/server.go:535:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-536-\t\treturn\nservices/frontend/server.go-537-\t}\n--\nservices/frontend/server.go-550-\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\nservices/frontend/server.go-551-\tif username == \"\" || password == \"\" {\nservices/frontend/server.go:552:\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\nservices/frontend/server.go-553-\t\treturn\nservices/frontend/server.go-554-\t}\n--\nservices/frontend/server.go-560-\t})\nservices/frontend/server.go-561-\tif err != nil {\nservices/frontend/server.go:562:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-563-\t\treturn\nservices/frontend/server.go-564-\t}\n--\nservices/frontend/server.go-582-\tinDate, outDate := r.URL.Query().Get(\"inDate\"), r.URL.Query().Get(\"outDate\")\nservices/frontend/server.go-583-\tif inDate == \"\" || outDate == \"\" {\nservices/frontend/server.go:584:\t\thttp.Error(w, \"Please specify inDate/outDate params\", http.StatusBadRequest)\nservices/frontend/server.go-585-\t\treturn\nservices/frontend/server.go-586-\t}\nservices/frontend/server.go-587-\nservices/frontend/server.go-588-\tif !checkDataFormat(inDate) || !checkDataFormat(outDate) {\nservices/frontend/server.go:589:\t\thttp.Error(w, \"Please check inDate/outDate format (YYYY-MM-DD)\", http.StatusBadRequest)\nservices/frontend/server.go-590-\t\treturn\nservices/frontend/server.go-591-\t}\n--\nservices/frontend/server.go-593-\thotelId := r.URL.Query().Get(\"hotelId\")\nservices/frontend/server.go-594-\tif hotelId == \"\" {\nservices/frontend/server.go:595:\t\thttp.Error(w, \"Please specify hotelId params\", http.StatusBadRequest)\nservices/frontend/server.go-596-\t\treturn\nservices/frontend/server.go-597-\t}\n--\nservices/frontend/server.go-599-\tcustomerName := r.URL.Query().Get(\"customerName\")\nservices/frontend/server.go-600-\tif customerName == \"\" {\nservices/frontend/server.go:601:\t\thttp.Error(w, \"Please specify customerName params\", http.StatusBadRequest)\nservices/frontend/server.go-602-\t\treturn\nservices/frontend/server.go-603-\t}\n--\nservices/frontend/server.go-605-\tusername, password := r.URL.Query().Get(\"username\"), r.URL.Query().Get(\"password\")\nservices/frontend/server.go-606-\tif username == \"\" || password == \"\" {\nservices/frontend/server.go:607:\t\thttp.Error(w, \"Please specify username and password\", http.StatusBadRequest)\nservices/frontend/server.go-608-\t\treturn\nservices/frontend/server.go-609-\t}\n--\nservices/frontend/server.go-621-\t})\nservices/frontend/server.go-622-\tif err != nil {\nservices/frontend/server.go:623:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-624-\t\treturn\nservices/frontend/server.go-625-\t}\n--\nservices/frontend/server.go-639-\t})\nservices/frontend/server.go-640-\tif err != nil {\nservices/frontend/server.go:641:\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-642-\t\treturn\nservices/frontend/server.go-643-\t}\n\n[ref E35]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 207,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that the new limiter at `limit.go` keys on the client IP, but the frontend sits behind nginx so it only sees 127.0.0.1, meaning all traffic shares a single 15 rps bucket that the generator and blackbox probes exceed. I'll verify this by checking the XFF handling, the 500 error timing, the 11:29 restart, and the gRPC Internal errors.\n\n\n\n"
+   }
+  },
+  {
+   "id": 208,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sim_action_failures_total{reason=\"http_500\"}",
+     "start": "2026-12-03T11:15:00Z",
+     "step": "30s"
+    }
+   }
+  },
+  {
+   "id": 209,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl --since '2026-12-03 11:28:50' --until '2026-12-03 11:29:25' --no-pager | head -n 40",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 210,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "prometheus_query",
+    "args": {
+     "kind": "metric_names",
+     "match": ".*grpc.*"
+    }
+   }
+  },
+  {
+   "id": 211,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "3 series\n{__name__=sim_action_failures_total,action=login,host=mon,instance=localhost:9300,job=traffic,reason=http_500,role=control,service=hotel-traffic}: 11:15:00=1 11:15:30=1 11:16:00=1 11:16:30=1 11:17:00=1 11:17:30=1 11:18:00=1 11:18:30=1 11:19:00=1 11:19:30=1 11:20:00=1 11:20:30=1 11:21:00=2 11:21:30=2 11:22:30=2 11:23:00=2 11:23:30=2 11:24:00=2 11:24:30=2 11:25:00=2 11:25:30=2 11:26:00=2 11:26:30=2 11:27:00=2 11:27:30=2 11:28:00=2 11:28:30=2 11:29:30=2 11:30:00=2 11:30:30=2 11:31:00=2 11:31:30=2 11:32:00=2 11:32:30=2 11:33:00=2 11:33:30=2 11:34:00=2 11:34:30=2 11:35:00=2 11:35:30=2 11:36:00=2\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=http_500,role=control,service=hotel-traffic}: 11:15:00=70 11:15:30=70 11:16:00=70 11:16:30=70 11:17:00=70 11:17:30=70 11:18:00=70 11:18:30=70 11:19:00=70 11:19:30=70 11:20:00=70 11:20:30=92 11:21:00=106 11:21:30=106 11:22:30=106 11:23:00=106 11:23:30=106 11:24:00=106 11:24:30=106 11:25:00=106 11:25:30=106 11:26:00=106 11:26:30=107 11:27:00=107 11:27:30=107 11:28:00=107 11:28:30=107 11:29:30=119 11:30:00=119 11:30:30=119 11:31:00=119 11:31:30=119 11:32:00=119 11:32:30=119 11:33:00=119 11:33:30=119 11:34:00=119 11:34:30=119 11:35:00=119 11:35:30=119 11:36:00=119\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_500,role=control,service=hotel-traffic}: 11:15:00=98 11:15:30=98 11:16:00=98 11:16:30=98 11:17:00=98 11:17:30=98 11:18:00=98 11:18:30=98 11:19:00=98 11:19:30=98 11:20:00=98 11:20:30=140 11:21:00=206 11:21:30=206 11:22:30=206 11:23:00=206 11:23:30=206 11:24:00=206 11:24:30=206 11:25:00=206 11:25:30=206 11:26:00=206 11:26:30=210 11:27:00=210 11:27:30=210 11:28:00=210 11:28:30=210 11:29:30=238 11:30:00=238 11:30:30=238 11:31:00=238 11:31:30=238 11:32:00=238 11:32:30=238 11:33:00=238 11:33:30=238 11:34:00=238 11:34:30=238 11:35:00=238 11:35:30=238 11:36:00=238\n[ref E38]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 212,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 11:28:51 vps2 apt.systemd.daily[2301]: /usr/bin/unattended-upgrade:567: DeprecationWarning: This process (pid=2301) is multi-threaded, use of fork() may lead to deadlocks in the child.\nDec 03 11:28:51 vps2 apt.systemd.daily[2301]:   pid = os.fork()\nDec 03 11:29:01 vps2 apt.systemd.daily[2301]: /usr/bin/unattended-upgrade:567: DeprecationWarning: This process (pid=2301) is multi-threaded, use of fork() may lead to deadlocks in the child.\nDec 03 11:29:01 vps2 apt.systemd.daily[2301]:   pid = os.fork()\nDec 03 11:29:04 vps2 systemd[1]: Reexecuting requested from client PID 17050 ('systemctl') (unit apt-daily-upgrade.service)...\nDec 03 11:29:04 vps2 systemd[1]: Reexecuting.\nDec 03 11:29:04 vps2 systemd[1]: systemd 255.4-1ubuntu8.18 running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)\nDec 03 11:29:04 vps2 systemd[1]: Detected virtualization microsoft.\nDec 03 11:29:04 vps2 systemd[1]: Detected architecture x86-64.\nDec 03 11:29:10 vps2 systemd[1]: Stopping chrony.service - chrony, an NTP client/server...\nDec 03 11:29:10 vps2 chronyd[902]: chronyd exiting\nDec 03 11:29:10 vps2 systemd[1]: Stopping cron.service - Regular background program processing daemon...\nDec 03 11:29:10 vps2 systemd[1]: cron.service: Deactivated successfully.\nDec 03 11:29:10 vps2 systemd[1]: Stopped cron.service - Regular background program processing daemon.\nDec 03 11:29:10 vps2 systemd[1]: Started cron.service - Regular background program processing daemon.\nDec 03 11:29:10 vps2 (cron)[17783]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 03 11:29:10 vps2 systemd[1]: chrony.service: Deactivated successfully.\nDec 03 11:29:10 vps2 systemd[1]: Stopped chrony.service - chrony, an NTP client/server.\nDec 03 11:29:10 vps2 cron[17783]: (CRON) INFO (pidfile fd = 3)\nDec 03 11:29:10 vps2 cron[17783]: (CRON) INFO (Skipping @reboot jobs -- not system startup)\nDec 03 11:29:10 vps2 systemd[1]: Starting chrony.service - chrony, an NTP client/server...\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@attractions.service - Hotel reservation: attractions service...\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@geo.service - Hotel reservation: geo service...\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@profile.service - Hotel reservation: profile service...\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@rate.service - Hotel reservation: rate service...\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@recommendation.service - Hotel reservation: recommendation service...\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@reservation.service - Hotel reservation: reservation service...\nDec 03 11:29:10 vps2 attractions[2230]: 2026-12-03T11:29:10Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/lifecycle.go:30 > got terminated, deregistering and stopping svc=attractions\nDec 03 11:29:10 vps2 systemd[1]: Stopping hotel@review.service - Hotel reservation: review service...\nDec 03 11:29:11 vps2 systemd[1]: Stopping hotel@user.service - Hotel reservation: user service...\nDec 03 11:29:11 vps2 systemd[1]: Stopping memcached@profile.service - memcached profile...\nDec 03 11:29:11 vps2 systemd[1]: Stopping memcached@rate.service - memcached rate...\nDec 03 11:29:11 vps2 systemd[1]: Stopping memcached@reserve.service - memcached reserve...\nDec 03 11:29:11 vps2 profile[2096]: 2026-12-03T11:29:10Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/lifecycle.go:30 > got terminated, deregistering and stopping svc=profile\nDec 03 11:29:11 vps2 systemd[1]: Stopping memcached@review.service - memcached review...\nDec 03 11:29:11 vps2 geo[2144]: 2026-12-03T11:29:10Z INF github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/obs/lifecycle.go:30 > got terminated, deregistering and stopping svc=geo\nDec 03 11:29:11 vps2 multipathd[9081]: multipathd: shut down\nDec 03 11:29:11 vps2 systemd[1]: Stopping multipathd.service - Device-Mapper Multipath Device Controller...\nDec 03 11:29:11 vps2 systemd[1]: Stopping packagekit.service - PackageKit Daemon...\nDec 03 11:29:11 vps2 systemd[1]: Stopping ModemManager.service - Modem Manager...\n\n[ref E40]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 213,
+   "ts": "2026-12-03T11:36:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "prometheus_query",
+    "result": "0 metric names\n\n[ref E39]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 214,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've identified the root cause: the frontend restarted with a new per-client rate limiter that keys on TCP source address, and since nginx proxies everything through 127.0.0.1, all traffic shares a single 15 rps bucket that the generator is exceeding, causing 429 errors. Now I'll verify the wiring, nginx configuration, exact start time, and the reboot reason to confirm the full picture.\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 215,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "run_script",
+    "args": {
+     "code": "import subprocess\nout = subprocess.run(['git','-C','/repo','show','f55ab46','--','services/frontend/server.go'],capture_output=True,text=True)\nprint(out.stdout[:3000])",
+     "language": "bash"
+    }
+   }
+  },
+  {
+   "id": 216,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -nE 'proxy_pass|X-Forwarded|set_real_ip|keepalive' /etc/nginx/sites-available/hotel",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 217,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sim_action_failures_total{action=\"search\",reason=\"http_429\"}",
+     "start": "2026-12-03T11:15:00Z",
+     "step": "30s"
+    }
+   }
+  },
+  {
+   "id": 218,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -b -1 --no-pager 2>/dev/null | tail -n 12; echo ===; last -x reboot shutdown 2>/dev/null | head -n 6",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 219,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "run_script",
+    "result": "[exit 2]\n[stderr]\n/script/script.sh: line 1: import: command not found\n/script/script.sh: line 2: syntax error near unexpected token `('\n/script/script.sh: line 2: `out = subprocess.run(['git','-C','/repo','show','f55ab46','--','services/frontend/server.go'],capture_output=True,text=True)'\n\n[ref E41]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 220,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n6:    keepalive 32;\n16:        proxy_pass http://hotel_frontend;\n20:        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\n[ref E42]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 221,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "1 series\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic}: 11:21:30=6 11:22:00=20 11:22:30=37 11:23:00=48 11:23:30=66 11:24:00=79 11:24:30=92 11:25:00=104 11:25:30=115 11:26:00=123 11:26:30=135 11:27:00=143 11:27:30=159 11:28:00=169 11:28:30=183 11:29:00=197 11:29:30=212 11:30:00=222 11:30:30=235 11:31:00=243 11:31:30=253 11:32:00=264 11:32:30=277 11:33:00=295 11:33:30=310 11:34:00=322 11:34:30=335 11:35:00=349 11:35:30=370 11:36:00=380 11:36:30=389 11:37:00=403\n[ref E43]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 222,
+   "ts": "2026-12-03T11:37:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 00:24:06 vps2 systemd[1]: lvm2-monitor.service: Deactivated successfully.\nDec 03 00:24:06 vps2 systemd[1]: Stopped lvm2-monitor.service - Monitoring of LVM2 mirrors, snapshots etc. using dmeventd or progress polling.\nDec 03 00:24:06 vps2 systemd[1]: Reached target shutdown.target - System Shutdown.\nDec 03 00:24:06 vps2 systemd[1]: Reached target final.target - Late Shutdown Services.\nDec 03 00:24:06 vps2 systemd[1]: systemd-poweroff.service: Deactivated successfully.\nDec 03 00:24:06 vps2 systemd[1]: Finished systemd-poweroff.service - System Power Off.\nDec 03 00:24:06 vps2 systemd[1]: Reached target poweroff.target - System Power Off.\nDec 03 00:24:06 vps2 systemd[1]: Shutting down.\nDec 03 00:24:06 vps2 systemd-shutdown[1]: Syncing filesystems and block devices.\nDec 03 00:24:06 vps2 systemd-shutdown[1]: Sending SIGTERM to remaining processes...\nDec 03 00:24:06 vps2 systemd-journald[315]: Received SIGTERM from PID 1 (systemd-shutdow).\nDec 03 00:24:06 vps2 systemd-journald[315]: Journal stopped\n===\nreboot   system boot  6.8.0-147-generi Thu Dec  3 11:10   still running\nshutdown system down  6.8.0-147-generi Thu Dec  3 00:24 - 11:10  (10:46)\nreboot   system boot  6.8.0-147-generi Wed Dec  2 23:42 - 00:24  (00:41)\nshutdown system down  6.8.0-147-generi Wed Dec  2 18:44 - 23:42  (04:57)\nreboot   system boot  6.8.0-147-generi Wed Dec  2 18:43 - 18:44  (00:01)\nshutdown system down  6.8.0-147-generi Wed Dec  2 12:18 - 18:43  (06:25)\n\n[ref E44]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 223,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed nginx proxies through 127.0.0.1, the 429 errors started right after the 11:20 deploy, and the 500s are pre-existing. Now I'll pin down the frontend start time, investigate a gRPC Internal error, and recheck the 500 rates.\n\n\n\n"
+   }
+  },
+  {
+   "id": 224,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sim_action_failures_total{action=\"search\"}"
+    }
+   }
+  },
+  {
+   "id": 225,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action, reason) (rate(sim_action_failures_total[2m]))",
+     "start": "2026-12-03T11:28:00Z",
+     "step": "30s"
+    }
+   }
+  },
+  {
+   "id": 226,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "systemctl show hotel-frontend -p ActiveEnterTimestamp -p MainPID; echo ===; journalctl -u hotel@reservation --since '11:25:30' --until '11:27:00' --no-pager | grep -iE 'ERR|error|panic' | head -n 8",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 227,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "4 series\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic} = 417 (at 11:37:31)\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_500,role=control,service=hotel-traffic} = 238 (at 11:37:31)\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=none,role=control,service=hotel-traffic} = 0 (at 11:37:31)\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=urlerror,role=control,service=hotel-traffic} = 106 (at 11:37:31)\n[ref E45]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 228,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "18 series\n{action=abandoned,reason=none}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=bot,reason=none}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=login,reason=http_429}: 11:28:00=0.01739 11:28:30=0.02609 11:29:00=0.02609 11:29:30=0.02609 11:30:00=0.02609 11:30:30=0.02609 11:31:00=0.01739 11:31:30=0.02609 11:32:00=0.04348 11:32:30=0.04348 11:33:00=0.03478 11:33:30=0.03478 11:34:00=0.02609 11:34:30=0.03478 11:35:00=0.03478 11:35:30=0.02609 11:36:00=0.01739 11:36:30=0.01739 11:37:00=0.02609 11:37:30=0.01739\n{action=login,reason=http_500}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=login,reason=none}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=login,reason=urlerror}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=recommend,reason=http_429}: 11:28:00=0.2957 11:28:30=0.2348 11:29:00=0.2261 11:29:30=0.2174 11:30:00=0.2435 11:30:30=0.2261 11:31:00=0.2609 11:31:30=0.2957 11:32:00=0.2522 11:32:30=0.2696 11:33:00=0.2174 11:33:30=0.1739 11:34:00=0.2 11:34:30=0.1913 11:35:00=0.2174 11:35:30=0.2087 11:36:00=0.2174 11:36:30=0.2522 11:37:00=0.2348 11:37:30=0.2783\n{action=recommend,reason=http_500}: 11:28:00=0.008696 11:28:30=0 11:29:00=0 11:29:30=0.1043 11:30:00=0.1043 11:30:30=0.1043 11:31:00=0.1043 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=recommend,reason=http_502}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=recommend,reason=none}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=recommend,reason=urlerror}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=reserve,reason=http_429}: 11:28:00=0.06957 11:28:30=0.06957 11:29:00=0.06957 11:29:30=0.06957 11:30:00=0.06957 11:30:30=0.06957 11:31:00=0.07826 11:31:30=0.06957 11:32:00=0.06087 11:32:30=0.06087 11:33:00=0.06956 11:33:30=0.06957 11:34:00=0.07826 11:34:30=0.06087 11:35:00=0.06087 11:35:30=0.06087 11:36:00=0.05217 11:36:30=0.05217 11:37:00=0.05217 11:37:30=0.06087\n{action=reserve,reason=none}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=reserve,reason=urlerror}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=search,reason=http_429}: 11:28:00=0.3739 11:28:30=0.4 11:29:00=0.4261 11:29:30=0.4522 11:30:00=0.4435 11:30:30=0.4174 11:31:00=0.3913 11:31:30=0.3217 11:32:00=0.3391 11:32:30=0.3478 11:33:00=0.4261 11:33:30=0.4783 11:34:00=0.487 11:34:30=0.4783 11:35:00=0.4522 11:35:30=0.487 11:36:00=0.4957 11:36:30=0.4435 11:37:00=0.4261 11:37:30=0.4\n{action=search,reason=http_500}: 11:28:00=0.03478 11:28:30=0 11:29:00=0 11:29:30=0.2435 11:30:00=0.2435 11:30:30=0.2435 11:31:00=0.2435 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=search,reason=none}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n{action=search,reason=urlerror}: 11:28:00=0 11:28:30=0 11:29:00=0 11:29:30=0 11:30:00=0 11:30:30=0 11:31:00=0 11:31:30=0 11:32:00=0 11:32:30=0 11:33:00=0 11:33:30=0 11:34:00=0 11:34:30=0 11:35:00=0 11:35:30=0 11:36:00=0 11:36:30=0 11:37:00=0 11:37:30=0\n[ref E46]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 229,
+   "ts": "2026-12-03T11:37:31+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nMainPID=0\nActiveEnterTimestamp=\n===\n\n[ref E47]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 230,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe 500 errors are one-off bursts from service restarts, and the real issue is the 429s. I'll check the limiter code, frontend restart time, and action rates to confirm.\n\n\n\n"
+   }
+  },
+  {
+   "id": 231,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "git_diff",
+    "args": {
+     "from_rev": "f55ab46~1",
+     "path": "services/frontend/server.go"
+    }
+   }
+  },
+  {
+   "id": 232,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (action) (rate(sim_actions_total[5m]))"
+    }
+   }
+  },
+  {
+   "id": 233,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "systemctl list-units --type=service --state=running --no-pager | grep -iE 'hotel|front|nginx' | head; echo ===; ps -o pid,lstart,cmd -p 2195",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 234,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "git_diff",
+    "result": "diff --git a/services/frontend/server.go b/services/frontend/server.go\nindex 9d3a984..aabf6a2 100644\n--- a/services/frontend/server.go\n+++ b/services/frontend/server.go\n@@ -109,7 +109,7 @@ func (s *Server) Run() error {\n \ttlsconfig := tls.GetHttpsOpt()\n \tsrv := &http.Server{\n \t\tAddr:    fmt.Sprintf(\":%d\", s.Port),\n-\t\tHandler: mux,\n+\t\tHandler: newLimiter().limit(mux),\n \t}\n \tif tlsconfig != nil {\n \t\tlog.Info().Msg(\"Serving https\")\n\n[ref E48]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 235,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "6 series\n{action=abandoned} = 0.4542 (at 11:38:19)\n{action=bot} = 0.322 (at 11:38:19)\n{action=login} = 0.1831 (at 11:38:19)\n{action=recommend} = 5.641 (at 11:38:19)\n{action=reserve} = 0.1322 (at 11:38:19)\n{action=search} = 8.525 (at 11:38:19)\n[ref E49]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 236,
+   "ts": "2026-12-03T11:38:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n  hotel@frontend.service           loaded active running Hotel reservation: frontend service\n  hotel@search.service             loaded active running Hotel reservation: search service\n  nginx.service                    loaded active running A high performance web server and a reverse proxy server\n  nginx_exporter.service           loaded active running nginx exporter for Prometheus\n===\n    PID                  STARTED CMD\n   2195 Thu Dec  3 11:20:45 2026 /opt/hotel/current/bin/frontend\n\n[ref E50]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 237,
+   "ts": "2026-12-03T11:39:00+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI'll confirm the 429 response comes from the app rather than nginx, then finalize the answer.\n\n\n"
+   }
+  },
+  {
+   "id": 238,
+   "ts": "2026-12-03T11:39:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -rnE 'limit_req|limit_conn' /etc/nginx/ 2>/dev/null | grep -v '#'; echo ===; grep -c ' 429 ' /var/log/nginx/hotel_access.log",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 239,
+   "ts": "2026-12-03T11:39:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "graph_upsert_node",
+    "args": {
+     "id": "svc:hotel-frontend",
+     "type": "component",
+     "kind": "service",
+     "name": "hotel-frontend",
+     "summary": "Hotel reservation HTTP frontend (entry point behind nginx; per-client rate limiter since build 62f262a deployed 2026-12-03 11:20:21)",
+     "details": {
+      "bin": "/opt/hotel/current/bin/frontend (pid 2195, started 2026-12-03 11:20:45)",
+      "build_note": "live build_info commit=62f262a (not in repo copy; repo HEAD f55ab46 2026-12-03 11:26 = the per-client limiter change, services/frontend/limit.go)",
+      "limit_note": "limit.go: token bucket perClientRate=15 rps burst=30, keyed on r.RemoteAddr \u2014 which is 127.0.0.1 for ALL clients behind the nginx reverse proxy (X-Forwarded-For set by nginx but not read by the limiter), so all users share one 15 rps bucket; the traffic generator alone sends ~15.3 rps from mon:10.97.0.215",
+      "consul": "registers as srv-frontend via vps1:8500"
+     }
+    }
+   }
+  },
+  {
+   "id": 240,
+   "ts": "2026-12-03T11:39:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n===\n914\n\n[ref E51]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 241,
+   "ts": "2026-12-03T11:39:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "graph_upsert_node",
+    "result": "ERROR: node svc:hotel-frontend already exists with type service; delete it first to change type",
+    "is_error": true
+   }
+  },
+  {
+   "id": 242,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed the 429 responses come from the app's limiter, not nginx, since the 18-byte body matches the limiter's error message. Now I'll attach the alerts, note the findings, update the plan, and submit the report.\n\n\n\n"
+   }
+  },
+  {
+   "id": 243,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "attach_alert",
+    "args": {
+     "alert_ids": [
+      50,
+      51,
+      52
+     ]
+    }
+   }
+  },
+  {
+   "id": 244,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_write",
+    "args": {
+     "title": "ActionFailuresHigh alerts: check sim_* reason labels first",
+     "body": "Alert rule (alerts.yml:126): rate(sim_action_failures_total[5m])/rate(sim_actions_total[5m])>0.05 for 2m, by action. The counters come from hotel-traffic (mon, job=traffic :9300) and carry a reason label (http_429/http_500/http_502/urlerror): `sum by (action,reason) (increase(sim_action_failures_total[30m]))` splits the failure causes instantly. urlerror = host/target down (reboot window); 500 bursts that coincide with service restarts (deploy restarts, unattended-upgrade systemd reexec) are connection-refused noise. Note: build_info commit may not exist in the repo copy (e.g. 62f262a) - verify behavior, don't assume commit equivalence. 2026-12-03 case: new per-client limiter in frontend (limit.go, 15 rps burst 30) keyed on r.RemoteAddr = 127.0.0.1 behind nginx proxy -> single shared bucket for ALL clients -> 429s; nginx sets X-Forwarded-For (sites-available/hotel:20) but limiter ignores it.",
+     "services": [
+      "hotel-frontend",
+      "hotel-traffic",
+      "nginx"
+     ]
+    }
+   }
+  },
+  {
+   "id": 245,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "note": "Trigger: login 23%/reserve 54%/search 5.7% fail, firing 11:24-11:31. Reasons: http_429 dominant + pre-existing 500 bursts from restarts.",
+       "ref": "E25,E27",
+       "status": "done",
+       "step": "Understand trigger"
+      },
+      {
+       "note": "Loaded.",
+       "status": "done",
+       "step": "Load playbooks"
+      },
+      {
+       "note": "Rule = 5m fail-rate per action >5% for 2m; reasons in reason label.",
+       "ref": "E18",
+       "status": "done",
+       "step": "Understand sim_* metrics"
+      },
+      {
+       "note": "PROVEN: frontend PID 2195 started 11:20:45 with build 62f262a (binaries 11:20:21) = f55ab46's limiter (limit.go 15rps/burst30 keyed on RemoteAddr; server.go Run: newLimiter().limit(mux)). Behind nginx all clients are 127.0.0.1 -> one shared 15 rps bucket; generator sends ~15.3 rps (8 workers gap=8/15 + journeys + bot/impatient) from single IP 10.97.0.215. 429 counters start 11:21:30 (search 6), alert 11:24. Nginx access log 429 body=18B = 'too many requests' app response; no limit_req in nginx. Search 429 ~40-49% of its 8.5 rps; reserve 0.07/0.13 rps = 54%; login 24%; recommend 4.8% (below threshold, no alert).",
+       "ref": "E43,E28,E48,E42,E51,E36,E49,E25,E33,E50,E21",
+       "status": "done",
+       "step": "H2: rate limiter deploy causes 429 failures"
+      },
+      {
+       "note": "Pre-existing 500s: flat until 11:20 (search=98), jump 98->206 at 11:20:30-11:21:00 (deploy restart of vps2 services 11:20:22-36), small bump at 11:29:30 (unattended-upgrade systemd reexec 11:29:04 restarted all hotel@* + memcached). gRPC code=Internal on GetProfiles/GetRates/CheckAvailability at 11:26 = sporadic, not alert cause.",
+       "ref": "E38,E37,E40",
+       "status": "done",
+       "step": "Investigate 500s on search/recommend"
+      },
+      {
+       "note": "reserve 54% = 429 only (no other reason; 52-54 429s in 30m, rate 0.069-0.078 vs 0.13 rps total).",
+       "ref": "E29,E31",
+       "status": "done",
+       "step": "Explain 54% reserve failure exactly"
+      },
+      {
+       "note": "Hosts were down ~11:10-11:20 (uptime 21min; vps2 last: powered off Dec 3 00:24, booted 11:10 - extended outage, reason unknown/off-record); explains urlerror spike 11:11-11:15 and Dec 1 100% alerts. Not the cause of these alerts (429s start 11:21:30, after 11:20:45 frontend restart).",
+       "ref": "E1,E44",
+       "status": "done",
+       "step": "Check reboot context"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 246,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "attach_alert",
+    "result": "attached: [50, 51, 52]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 247,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_write",
+    "result": "saved note #1",
+    "is_error": false
+   }
+  },
+  {
+   "id": 248,
+   "ts": "2026-12-03T11:39:21+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Understand trigger (E25,E27) - Trigger: login 23%/reserve 54%/search 5.7% fail, firing 11:24-11:31. Reasons: http_429 dominant + pre-existing 500 bursts from restarts.\n[x] Load playbooks - Loaded.\n[x] Understand sim_* metrics (E18) - Rule = 5m fail-rate per action >5% for 2m; reasons in reason label.\n[x] H2: rate limiter deploy causes 429 failures (E43,E28,E48,E42,E51,E36,E49,E25,E33,E50,E21) - PROVEN: frontend PID 2195 started 11:20:45 with build 62f262a (binaries 11:20:21) = f55ab46's limiter (limit.go 15rps/burst30 keyed on RemoteAddr; server.go Run: newLimiter().limit(mux)). Behind nginx all clients are 127.0.0.1 -> one shared 15 rps bucket; generator sends ~15.3 rps (8 workers gap=8/15 + journeys + bot/impatient) from single IP 10.97.0.215. 429 counters start 11:21:30 (search 6), alert 11:24. Nginx access log 429 body=18B = 'too many requests' app response; no limit_req in nginx. Search 429 ~40-49% of its 8.5 rps; reserve 0.07/0.13 rps = 54%; login 24%; recommend 4.8% (below threshold, no alert).\n[x] Investigate 500s on search/recommend (E38,E37,E40) - Pre-existing 500s: flat until 11:20 (search=98), jump 98->206 at 11:20:30-11:21:00 (deploy restart of vps2 services 11:20:22-36), small bump at 11:29:30 (unattended-upgrade systemd reexec 11:29:04 restarted all hotel@* + memcached). gRPC code=Internal on GetProfiles/GetRates/CheckAvailability at 11:26 = sporadic, not alert cause.\n[x] Explain 54% reserve failure exactly (E29,E31) - reserve 54% = 429 only (no other reason; 52-54 429s in 30m, rate 0.069-0.078 vs 0.13 rps total).\n[x] Check reboot context (E1,E44) - Hosts were down ~11:10-11:20 (uptime 21min; vps2 last: powered off Dec 3 00:24, booted 11:10 - extended outage, reason unknown/off-record); explains urlerror spike 11:11-11:15 and Dec 1 100% alerts. Not the cause of these alerts (429s start 11:21:30, after 11:20:45 frontend restart).\nNot checked (no valid ref): Load playbooks. Give the ref of the result that showed it (your refs are E1-E51), or set the item back to pending.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 249,
+   "ts": "2026-12-03T11:39:40+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nAll checks are done. Submitting the report.\n\n"
+   }
+  },
+  {
+   "id": 250,
+   "ts": "2026-12-03T11:39:40+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "submit_report",
+    "args": {
+     "verdict": "root_cause",
+     "confidence": 0.95,
+     "title": "New per-client rate limiter in hotel-frontend throttles ALL users behind nginx (429 storm)",
+     "summary": "The ActionFailuresHigh alerts (login 23.26%, reserve 54.05%, search 5.74%, firing 11:24\u201311:31) are caused by the per-client rate limiter deployed into hotel-frontend at 2026-12-03 11:20:21 (build commit 62f262a, frontend process started 11:20:45), which ships the change from repo commit f55ab46 (services/frontend/limit.go + server.go). The limiter is a token bucket of 15 req/s (burst 30) keyed on `r.RemoteAddr`. Because the frontend runs behind the nginx reverse proxy, `r.RemoteAddr` is 127.0.0.1 for every client \u2014 the real client IP arrives in X-Forwarded-For (set by nginx, sites-available/hotel:20) but is ignored by the limiter. Result: the entire site shares ONE 15 req/s bucket. The traffic generator alone sends ~15.3 req/s from a single source IP (8 workers at gap 8/15 s + a journey every 10 s + ~5% bot/impatient noise), so demand sits at/above the cap and the bucket drains continuously, making the 429 share of all actions climb steadily (first 429 at 11:21:30, alerts fired after the 2-minute `for` clause). Consequences at 11:32: ~40\u201349% of search requests, 54% of reservations, 23% of logins, and ~5% of recommendations are rejected with HTTP 429 (\"too many requests\"); any real user is equally throttled. Pre-existing, unrelated issues observed but not the cause: 500 bursts exactly at service-restart moments (11:20:22\u201336 deploy restarts on vps2, 11:29:10 systemd reexec by unattended-upgrades) and an earlier ~11:10\u201311:20 all-host power-off window (vps2 powered off Dec 3 00:24, booted 11:10; reason off-record) which produced the urlerror spike.",
+     "evidence": [
+      {
+       "ref": "E28",
+       "detail": "services/frontend/limit.go (commit f55ab46): perClientRate=15.0, perClientBurst=30.0 token bucket; allow(client) keyed by client from net.SplitHostPort(r.RemoteAddr); limit() returns http.Error(w, \"too many requests\", http.StatusTooManyRequests).",
+       "quote": "perClientRate  = 15.0",
+       "kind": "code"
+      },
+      {
+       "ref": "E48",
+       "detail": "git diff f55ab46~1..f55ab46 services/frontend/server.go: Handler changed from `mux` to `newLimiter().limit(mux)` in Server.Run().",
+       "quote": "+\t\tHandler: newLimiter().limit(mux),",
+       "kind": "code"
+      },
+      {
+       "ref": "E21",
+       "detail": "Prometheus build_info: every running service (incl. frontend on vps1:9080) exports commit=62f262a \u2014 the freshly deployed build containing the limiter.",
+       "quote": "{__name__=build_info,commit=62f262a,exported_service=frontend,host=vps1,instance=vps1:9080...} = 1",
+       "kind": "metric"
+      },
+      {
+       "ref": "E50",
+       "detail": "vps1: frontend PID 2195 STARTED Thu Dec 3 11:20:45 2026 (binaries in /opt/hotel/current/bin/ dated 11:20:21, E23) \u2014 the moment the limiter went live.",
+       "quote": "2195 Thu Dec  3 11:20:45 2026 /opt/hotel/current/bin/frontend",
+       "kind": "command"
+      },
+      {
+       "ref": "E43",
+       "detail": "sim_action_failures_total{action=\"search\",reason=\"http_429\"} (mon hotel-traffic): 0 until 11:21:30, then 6, 20, 37, 48 ... 417 by 11:37 \u2014 first 429s within 90 s of the new frontend starting, rising monotonically.",
+       "quote": "11:21:30=6 11:22:00=20 11:22:30=37",
+       "kind": "metric"
+      },
+      {
+       "ref": "E42",
+       "detail": "nginx sites-available/hotel: proxy_pass http://hotel_frontend + proxy_set_header X-Forwarded-For \u2014 all clients arrive at the frontend as 127.0.0.1, so the limiter's per-RemoteAddr key is one bucket for everyone; E51 confirms no limit_req/limit_conn in nginx (429s are the app's).",
+       "quote": "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+       "kind": "config"
+      },
+      {
+       "ref": "E36",
+       "detail": "vps1 /var/log/nginx/hotel_access.log: 429 responses from client 10.97.0.215 (mon) with 18-byte body = the limiter's \"too many requests\" (not an nginx error page).",
+       "quote": "10.97.0.215 [2026-12-03T11:30:08+00:00] \"GET /hotels?...\" 429 18 rt=0.000 urt=0.000 us=429",
+       "kind": "log"
+      },
+      {
+       "ref": "E33",
+       "detail": "Traffic generator pacing (hotel-traffic.py): 8 workers each with gap=WORKERS/RATE=8/15 s => 15 rps baseline, plus journeys (login+search+reserve) every 10 s and ~5% bot/impatient requests from the same single source IP \u2014 aggregate demand \u2265 the 15 rps single shared bucket.",
+       "quote": "gap = WORKERS / RATE",
+       "kind": "code"
+      },
+      {
+       "ref": "E25",
+       "detail": "5m failure-ratio trend: reserve climbs 0% (11:21) -> 20.7% (11:24:30) -> 54.05% (11:32); login 2.2% (11:21) -> 23.81% (11:32); search ~5.7\u20136% sustained after 11:22; recommend ~5% (stayed under the 5%+2m alert line). Matches alert values exactly.",
+       "quote": "{action=reserve}: 11:24:30=0.2069 ... 11:32:00=0.5405",
+       "kind": "metric"
+      },
+      {
+       "ref": "E29",
+       "detail": "reserve failures over 30m are http_429 only (52.4, no urlerror/500) \u2014 the 54% reserve failure is entirely rate limiting.",
+       "quote": "{action=reserve,reason=http_429} = 52.4",
+       "kind": "metric"
+      },
+      {
+       "ref": "E38",
+       "detail": "500s are pre-existing and restart-correlated, not the cause: sim_action_failures_total{reason=\"http_500\"} flat at search=98/recommend=70/login=1 from 11:15\u201311:20, jump at 11:20:30\u201311:21:00 (deploy restarts of vps2 services, E37) and a small bump at 11:29:30 (systemd reexec from unattended-upgrades at 11:29:04, E40).",
+       "quote": "{...action=recommend...reason=http_500...}: 11:20:00=70 11:20:30=92 11:21:00=106",
+       "kind": "metric"
+      },
+      {
+       "ref": "E18",
+       "detail": "Alert rule: sum by (action) (rate(sim_action_failures_total[5m])) / sum by (action) (rate(sim_actions_total[5m])) > 0.05, for: 2m \u2014 why the rising 429 share fired the three alerts.",
+       "quote": "expr: | sum by (action) (rate(sim_action_failures_total[5m])) / ... > 0.05",
+       "kind": "config"
+      }
+     ],
+     "recommendation": "Fix the limiter key in services/frontend/limit.go (limit() function): use the real client IP from the first entry of the X-Forwarded-For header (already set by nginx, sites-available/hotel:20) instead of r.RemoteAddr, so each real client gets its own 15 rps/burst 30 bucket. Additionally, verify perClientRate=15 fits legitimate per-client usage \u2014 the load generator's legitimate aggregate (~15.3 rps) already sits at the cap, so even with per-IP keys the generator's single IP will still be throttled; consider raising perClientRate (e.g. 50) or configuring per-real-IP limiting in nginx (limit_req keyed on $remote_addr) instead of in the app. Short-term mitigation: revert the frontend binary to the pre-f55ab46 build (or temporarily disable/raise the limit) and re-deploy to vps1, then confirm sim_action_failures_total{reason=\"http_429\"} stops climbing. Separately, investigate why all four hosts were powered off from 2026-12-03 00:24 (vps2, per `last -x`) until the 11:10 boot, and why vps2's backends were restarted again at 11:29 by an unattended-upgrades systemd reexec \u2014 both produced transient urlerror/500 noise but are not the cause of these alerts.",
+     "services": [
+      "hotel-frontend",
+      "hotel-traffic",
+      "nginx"
+     ]
+    }
+   }
+  },
+  {
+   "id": 251,
+   "ts": "2026-12-03T11:39:40+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "submit_report",
+    "result": "report saved; the investigation is finished.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 252,
+   "ts": "2026-12-03T11:39:40+00:00",
+   "type": "info",
+   "content": {
+    "message": "report submitted: root_cause"
+   }
+  }
+ ]
+}

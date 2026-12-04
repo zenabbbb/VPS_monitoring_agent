@@ -1,0 +1,177 @@
+From c91a0efb2da6d4b617612003d9ae736fb34173ac Mon Sep 17 00:00:00 2001
+From: Karim Haddad <karim@hotel.local>
+Date: Wed, 2 Dec 2026 09:12:00 +0000
+Subject: [PATCH] search: hedge slow rate requests, validate location
+
+- send a second GetRates after 10ms if the first hasn't answered
+  (SEARCH_RATE_HEDGE to change it)
+- return InvalidArgument for out-of-range lat/lon
+- skip rate call when geo returns no hotels
+- remove per-hotel trace logs
+- frontend: 400 for non-numeric lat/lon
+---
+ services/frontend/server.go | 17 ++++++++++---
+ services/search/rates.go    | 50 +++++++++++++++++++++++++++++++++++++
+ services/search/server.go   | 22 +++++++---------
+ 3 files changed, 72 insertions(+), 17 deletions(-)
+ create mode 100644 services/search/rates.go
+
+diff --git a/services/frontend/server.go b/services/frontend/server.go
+index 39511c5..4fe6483 100644
+--- a/services/frontend/server.go
++++ b/services/frontend/server.go
+@@ -24,6 +24,8 @@ import (
+ 	"github.com/opentracing/opentracing-go"
+ 	"github.com/rs/zerolog/log"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
+ )
+ 
+ var (
+@@ -222,10 +224,13 @@ func (s *Server) searchHandler(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	Lat, _ := strconv.ParseFloat(sLat, 32)
+-	lat := float32(Lat)
+-	Lon, _ := strconv.ParseFloat(sLon, 32)
+-	lon := float32(Lon)
++	Lat, errLat := strconv.ParseFloat(sLat, 32)
++	Lon, errLon := strconv.ParseFloat(sLon, 32)
++	if errLat != nil || errLon != nil {
++		http.Error(w, "lat/lon must be numbers", http.StatusBadRequest)
++		return
++	}
++	lat, lon := float32(Lat), float32(Lon)
+ 
+ 	log.Trace().Msg("starts searchHandler querying downstream")
+ 
+@@ -237,6 +242,10 @@ func (s *Server) searchHandler(w http.ResponseWriter, r *http.Request) {
+ 		InDate:  inDate,
+ 		OutDate: outDate,
+ 	})
++	if status.Code(err) == codes.InvalidArgument {
++		http.Error(w, status.Convert(err).Message(), http.StatusBadRequest)
++		return
++	}
+ 	if err != nil {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+diff --git a/services/search/rates.go b/services/search/rates.go
+new file mode 100644
+index 0000000..4db6fc2
+--- /dev/null
++++ b/services/search/rates.go
+@@ -0,0 +1,50 @@
++package search
++
++import (
++	"os"
++	"time"
++
++	rate "github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/services/rate/proto"
++	context "golang.org/x/net/context"
++)
++
++// hedgeAfter is how long we wait for rate before sending the same request again.
++// GetRates is a read with no side effects, so a second copy is safe; the first answer wins.
++// Default is close to GetRates' usual p95, so only the slow tail gets a second request.
++var hedgeAfter = func() time.Duration {
++	if v, err := time.ParseDuration(os.Getenv("SEARCH_RATE_HEDGE")); err == nil && v > 0 {
++		return v
++	}
++	return 10 * time.Millisecond
++}()
++
++type ratesReply struct {
++	res *rate.Result
++	err error
++}
++
++// getRates asks rate for prices and sends a second copy of the request if the first is slow.
++func (s *Server) getRates(ctx context.Context, req *rate.Request) (*rate.Result, error) {
++	replies := make(chan ratesReply)
++	call := func() {
++		res, err := s.rateClient.GetRates(ctx, req)
++		replies <- ratesReply{res, err}
++	}
++
++	go call()
++	select {
++	case r := <-replies:
++		return r.res, r.err
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-time.After(hedgeAfter):
++		go call()
++	}
++
++	select {
++	case r := <-replies:
++		return r.res, r.err
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
+diff --git a/services/search/server.go b/services/search/server.go
+index 8ceddf5..beb4b57 100644
+--- a/services/search/server.go
++++ b/services/search/server.go
+@@ -19,7 +19,9 @@ import (
+ 	"github.com/rs/zerolog/log"
+ 	context "golang.org/x/net/context"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/keepalive"
++	"google.golang.org/grpc/status"
+ )
+ 
+ const name = "srv-search"
+@@ -126,11 +128,9 @@ func (s *Server) getGprcConn(name string) (*grpc.ClientConn, error) {
+ 
+ // Nearby returns ids of nearby hotels ordered by ranking algo
+ func (s *Server) Nearby(ctx context.Context, req *pb.NearbyRequest) (*pb.SearchResult, error) {
+-	// find nearby hotels
+-	log.Trace().Msg("in Search Nearby")
+-
+-	log.Trace().Msgf("nearby lat = %f", req.Lat)
+-	log.Trace().Msgf("nearby lon = %f", req.Lon)
++	if req.Lat < -90 || req.Lat > 90 || req.Lon < -180 || req.Lon > 180 {
++		return nil, status.Errorf(codes.InvalidArgument, "location out of range: %v,%v", req.Lat, req.Lon)
++	}
+ 
+ 	nearby, err := s.geoClient.Nearby(ctx, &geo.Request{
+ 		Lat: req.Lat,
+@@ -139,13 +139,11 @@ func (s *Server) Nearby(ctx context.Context, req *pb.NearbyRequest) (*pb.SearchR
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-
+-	for _, hid := range nearby.HotelIds {
+-		log.Trace().Msgf("get Nearby hotelId = %s", hid)
++	if len(nearby.HotelIds) == 0 {
++		return new(pb.SearchResult), nil
+ 	}
+ 
+-	// find rates for hotels
+-	rates, err := s.rateClient.GetRates(ctx, &rate.Request{
++	rates, err := s.getRates(ctx, &rate.Request{
+ 		HotelIds: nearby.HotelIds,
+ 		InDate:   req.InDate,
+ 		OutDate:  req.OutDate,
+@@ -159,10 +157,8 @@ func (s *Server) Nearby(ctx context.Context, req *pb.NearbyRequest) (*pb.SearchR
+ 	// * price (best discount?)
+ 	// * reviews
+ 
+-	// build the response
+-	res := new(pb.SearchResult)
++	res := &pb.SearchResult{HotelIds: make([]string, 0, len(rates.RatePlans))}
+ 	for _, ratePlan := range rates.RatePlans {
+-		log.Trace().Msgf("get RatePlan HotelId = %s, Code = %s", ratePlan.HotelId, ratePlan.Code)
+ 		res.HotelIds = append(res.HotelIds, ratePlan.HotelId)
+ 	}
+ 	return res, nil
+-- 
+2.52.0.windows.1
+

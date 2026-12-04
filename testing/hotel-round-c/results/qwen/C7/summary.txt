@@ -1,0 +1,144 @@
+﻿tokens in=8397798 (cached 8253531) out=100195 total=8497993; tool calls=80; turns=202
+OUTSIDE-ACCESS: none
+--- final answer ---
+# Root cause: your VMs are being power-cycled from the Hyper‑V host ~12 times in 2 days — and the new frontend build adds 300 ms/2 s HTTP timeouts that turn any backend slowness into more 502s
+
+## What I found
+
+**Topology (from the hosts):** vps1 = nginx(:80) → frontend(:5000) + consul + search · vps2 = all 8 gRPC backend services · vps3 = 8 mongod instances · mon = prometheus/jaeger/load generator ("hotel-traffic/1.0" is the monitor's synthetic traffic; real customers also appear, e.g. `Mozilla/5.0 (Linux; Android 14)` at 23:45).
+
+**1. The whole cluster (all 4 VMs) is down 12 times in 2 days — from the hypervisor.**
+`journalctl --list-boots` on every host shows the same ~12 reboot windows (Dec 1 14:55 → Dec 3 22:53), and every shutdown is logged in the guests as:
+
+```
+kernel: hv_utils: Shutdown request received - graceful shutdown initiated
+```
+
+i.e. the host at **10.97.0.1** gracefully stops the VMs, not the OSes. It even crash-looped: Dec 2 03:35–03:41 vps1 cycled **5 times in 5.5 min** (one boot lasted 0 seconds), vps2 3 times. After each boot, host-side automation SSHes in as `ubuntu from 10.97.0.1` and restarts the `hotel@*` services (seen on vps1 22:53:50, vps2 Dec 2 10:11, vps3 Dec 2 10:21).
+
+Every such cycle takes down nginx's upstream: requests that land while nginx is up but the frontend is still starting get `connect() failed (111: Connection refused)` / `upstream prematurely closed connection` → **the nginx "502 Bad Gateway" page**. That is exactly the log signature of the customer 502s:
+- Dec 2 10:11:39 — 16× premature-closure + refused burst (go-live deploy: nginx site enabled + frontend restarted)
+- Dec 3 22:53:52 and 23:03:33 — `GET /hotels`, `GET /recommendations` 502s during the post-reboot deploy (frontend stopped 22:53:52→23:03:33)
+- scattered Dec 1–2 502s falling inside the short boot windows (e.g. Dec 2 01:22–01:23, a 64-second uptime)
+
+After each reboot there's a convergence window (services re-registering in consul, mongods starting, the Dec 2 10:11 case also had consul itself only starting at 10:13:04) → gRPC Unavailable → plain 500s. Total in the Dec 1–3 00:00 log: **/user 51×500 + 2×502, /reservation 42×500 + 1×502** (out of ~2,000 each). Dec 1 15:58:25 even shows a `/reservation` 500 with `latency=3762ms` as vps3's mongods died at 15:58:22.
+
+**2. The new frontend build (deployed Dec 3 23:03, `current -> /opt/hotel/87c4c48`; matches commit 9bbc015 — I verified the binary contains `cacheStatic` from that commit) makes 502s much more likely even when the host is up**, because of two settings added in `services/frontend/server.go`:
+
+```go
+WriteTimeout: 300 * time.Millisecond,
+IdleTimeout:    2 * time.Second,
+```
+
+- **`WriteTimeout: 300ms`**: the whole handler must finish within 300 ms of the request being read. `/user` (login) and `/reservation` (booking) each chain 1–3 gRPC calls into MongoDB-backed services; any slow query, gRPC reconnect, GC pause, or vps2/vps3 blip pushes a handler past 300 ms → Go closes the connection mid-request → nginx returns **502 Bad Gateway**.
+- **`IdleTimeout: 2s` vs nginx `upstream hotel_frontend { keepalive 32; }`**: Go closes idle keep-alive connections after 2 s while nginx still considers them reusable; a request sent on a just-closed pooled connection → `upstream prematurely closed connection` → **502**. This race hits exactly the *low-frequency* endpoints — login and booking arrive on connections that sat idle >2 s, unlike the hot `/hotels` path. That matches your symptom precisely. (It hasn't fired in the logs yet only because the monitor's synthetic load keeps the pool hot; sparse real-customer traffic is where it will bite.)
+
+**3. The running binary also has a gRPC keepalive mismatch** (secondary): since 23:04 the frontend journal shows repeated `Client received GoAway with error code ENHANCE_YOUR_CALM and debug data equal to ASCII "too_many_pings"` (23:04, 23:05, 23:08, 23:13, 23:24) — the frontend's gRPC client pings the backends faster than the servers' default 5-minute `MinReceivedPingInterval` allows, so each connection gets GoAway'd, dropping RPCs → sporadic 500s on every route (e.g. `POST /reservation` 500 at 23:03:22). Note the repo's `dialer/dialer.go` sets no ping interval (`Time` unset = no pings), so the deployed source has diverged from this checkout — worth reconciling.
+
+## How to fix it
+
+**Priority 1 — stop the host power-cycling (the dominant root cause):** investigate the Hyper-V host at 10.97.0.1. 12 cycles in 2 days, irregular spacing (9 min to 22.5 h), a multi-boot crash loop on Dec 2 03:35, and even the monitor box being cycled points at a failing host (hardware/power/watchdog) or a runaway host-level job/agent stopping the VMs (the `ubuntu` logins from 10.97.0.1 seconds before each stop). Check the host's event log/crash dumps, and if it's provider infrastructure, open a ticket or migrate the VMs. No app-side change survives this — every cycle is a customer outage.
+
+**Priority 2 — fix the frontend HTTP timeouts** (the "Bad Gateway when booking/logging in" amplifier in `services/frontend/server.go`):
+
+```go
+ReadHeaderTimeout: 5 * time.Second,
+ReadTimeout:       30 * time.Second,
+WriteTimeout:      30 * time.Second,   // was 300ms
+IdleTimeout:       60 * time.Second,   // was 2s; must exceed how long nginx's keepalive pool can sit idle
+MaxHeaderBytes:    64 << 10,
+```
+
+(or simply drop the `WriteTimeout`/`IdleTimeout` lines).
+
+**Priority 3 — fix the gRPC keepalive:** set the client's `keepalive.ClientParameters.Time` ≥ the servers' `MinReceivedPingInterval` (default 5 min), or set `MinReceivedPingInterval` on the servers to match; cleanest is to disable client pings (as in the repo's current `dialer.go`) — and reconcile the deployed source with the repo.
+
+**Priority 4 — hardening/observability (from the same deploy cycle):**
+- Restore the error-detail logging removed on Dec 1 (gRPC code, trace id, params, Mongo failure logs in `obs/interceptors.go` / `obs/metrics.go`) — with the current logs the frontend journal is nearly useless for diagnosis.
+- Add per-call gRPC timeouts (e.g. `context.WithTimeout` 5–10 s) in the frontend handlers so degraded backends fail fast with a 500 instead of hanging until the connection is cut.
+- `hotel-backup.timer` on vps3 fails every hour (`backup volume /mnt/backup is not mounted`) — your data host currently has **no working DB backups**; fix the mount.
+- The `/partner/` location proxies to `127.0.0.1:9300` on vps1 where nothing listens (the service runs on mon:9300), so the monitor's 5 s probe generates ~780 fake 502s a day — fix the upstream or remove the probe.
+- Add Prometheus alerts (mon already runs it) for: host/VM down, `mongod@*` down, consul service health, and 5xx rate on vps1.
+
+**Bottom line:** the customer-facing "Bad Gateway" pages so far come from the whole cluster going down as the Hyper-V host is repeatedly stopped/crashed (nginx up, frontend down/restarting → 502), plus the Dec 3 23:03 deploy's `WriteTimeout: 300ms`/`IdleTimeout: 2s` settings, which will independently produce 502s on booking/login whenever any backend call is slow. The app itself is healthy right now (zero 5xx since the 23:03 restart, including real customer requests at 23:45), but until the host at 10.97.0.1 stops power-cycling the VMs, expect another full outage — with 502s on every in-flight login/booking — roughly a dozen times per two days.
+--- calls ---
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\docker-compose.yml"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\config.json"}
+run_shell_command {"command": "dir /s /b C:\\qwenlab\\C7\\hotel\\cmd C:\\qwenlab\\C7\\hotel\\services", "description": "List files under cmd and services directories"}
+grep_search {"pattern": "502|Bad Gateway|bad gateway", "path": "C:\\qwenlab\\C7\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\services\\frontend\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\cmd\\frontend\\main.go"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C7\\hotel log --oneline -15 -- services/frontend/server.go", "description": "Show git history of frontend server.go"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C7\\hotel log -3 --stat --format=\"%H %ad %s\"", "description": "Show recent commit stats"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C7\\hotel show 9bbc015 -- services/frontend/server.go", "description": "Show diff of latest commit to frontend server.go"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C7\\hotel show e1476a9 -- obs/interceptors.go obs/metrics.go deploy/README.md deploy/infra-sync.sh deploy/db/db-maintenance.sh deploy/db/maintenance.js", "description": "Show diff of Dec 1 commit for obs and deploy files"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"hostname; sudo ss -ltnp | head -50\"", "description": "SSH to vps1: show hostname and listening ports"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"ls -la /etc/nginx /etc/nginx/conf.d /etc/nginx/sites-enabled 2>/dev/null; cat /etc/nginx/conf.d/*.conf 2>/dev/null\"", "description": "SSH to vps1: list nginx config and print site configs"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo cat /etc/nginx/sites-enabled/hotel; ls -la /var/log/nginx/ 2>/dev/null\"", "description": "SSH to vps1: read hotel nginx site config and list nginx logs"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -E '502|prematurely|upstream' /var/log/nginx/hotel_error.log | tail -40\"", "description": "SSH to vps1: grep nginx error log for 502/upstream errors"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -E ' (502|504) ' /var/log/nginx/hotel_access.log | grep -vE 'partner' | tail -30; echo ---; sudo grep -cE ' (502) ' /var/log/nginx/hotel_access.log\"", "description": "SSH to vps1: find 502 ent
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -E ' 502 ' /var/log/nginx/hotel_access.log | grep -v partner | awk -F'\\\"' '{print \\$2}' | awk '{print \\$1, \\$2}' | sort | uniq -c | sort -rn; echo ---; sudo grep -E '127.0.0.1:5000' /var/l
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -E ' 502 ' /var/log/nginx/hotel_access.log | grep -v partner | grep -oE '(GET|POST|PUT|DELETE) [^? ]+' | sort | uniq -c | sort -rn; echo ---; sudo grep '127.0.0.1:5000' /var/log/nginx/hotel_err
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -cE 'prematurely' /var/log/nginx/hotel_error.log /var/log/nginx/hotel_error.log.1 2>/dev/null; sudo grep -E 'prematurely' /var/log/nginx/hotel_error.log | tail -8; echo ---; sudo journalctl -u 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -E 'prematurely' /var/log/nginx/hotel_error.log.1 | head -8; echo ---; sudo journalctl --unit=frontend.service --no-pager -n 5 2>&1 | head; ls /etc/systemd/system/ | head -40\"", "description":
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo cat /etc/systemd/system/hotel@.service; echo ===; sudo journalctl -u hotel@frontend --no-pager -n 40\"", "description": "SSH to vps1: show hotel@ unit and frontend journal"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\services\\frontend\\static\\index.html"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\dialer\\dialer.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"tail -30 /var/log/nginx/hotel_access.log; echo ===; sudo ls -la /opt/hotel/ /opt/hotel/current/ /opt/hotel/current/bin/ 2>/dev/null | head -60\"", "description": "SSH to vps1: tail access log and inspect
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo cat /opt/hotel/current/COMMIT; echo; sudo cat /opt/hotel/053e04a/COMMIT /opt/hotel/85fa2ad/COMMIT 2>/dev/null\"", "description": "SSH to vps1: read deployed commit hashes"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C7\\hotel cat-file -t 87c4c48 2>&1 & git -C C:\\qwenlab\\C7\\hotel log --all --oneline | findstr /i \"87c4c48 9bbc015 053e04a 85fa2ad\"", "description": "Check if deployed commit hashes exist in local git"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"echo CUR; sudo grep -E ' (5[0-9][0-9]) ' /var/log/nginx/hotel_access.log | grep -v partner | grep -oE '(GET|POST|PUT|DELETE) /[^? ]+' | sort | uniq -c; echo PREV; sudo grep -E ' (5[0-9][0-9]) ' /var/log/
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"for e in user reservation; do echo ==PREV-$e==; sudo grep 'POST /'e /var/log/nginx/hotel_access.log.1 | grep -cE ' 5[0-9][0-9] '; sudo grep 'POST /'e /var/log/nginx/hotel_access.log.1 | grep -cE ' 502 ';
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"echo user:; sudo grep 'POST /user' /var/log/nginx/hotel_access.log.1 | grep -cE ' 502 '; sudo grep 'POST /user' /var/log/nginx/hotel_access.log.1 | grep -cE ' 500 '; echo resv:; sudo grep 'POST /reservat
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log.1 | grep ' 502 ' | grep -oE '2026-12-[0-9]+T[0-9]+' | sort | uniq -c; echo INFRA; sudo journalctl -u infra-sync -u db-maintenance --no-pager -S '20
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"hostname; sudo ss -ltnp | head -40\"", "description": "SSH to vps2: show listeners"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"hostname; sudo ss -ltnp | head -60\"", "description": "SSH to vps3: show listeners"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl -u infra-sync -u db-maintenance --no-pager -S '2026-12-01' | tail -60\"", "description": "SSH to vps3: infra-sync and db-maintenance journal since Dec 1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl --list-boots --no-pager; echo ---; sudo journalctl -b -1 --no-pager -o short-iso | tail -25; echo ---; sudo journalctl -b -2 --no-pager -o short-iso | tail -15\"", "description": "SSH to 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl -b -6 --no-pager | grep -iE 'reboot|poweroff|shutdown|halt' | head -20; echo ===CRON; ls -la /etc/cron.d /etc/cron.daily /var/spool/cron/crontabs 2>/dev/null; sudo cat /etc/cron.d/* 2>/de
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo cat /etc/systemd/system/hotel-backup.timer /etc/systemd/system/hotel-backup.service 2>/dev/null; echo ===J; sudo journalctl -u hotel-backup --no-pager -S 2026-12-01 | head -40; echo ===HV; for b in 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"for b in -11 -10 -9 -8 -7 -6 -5 -4 -3 -2 -1; do echo BOOT$b; sudo journalctl -b $b --no-pager | grep -E 'Shutdown request received|Starting Power Off|Starting System Reboot|shutdown' | head -3; done\"", 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"echo user-total-by-hour; sudo grep 'POST /user' /var/log/nginx/hotel_access.log.1 | grep -oE '2026-12-[0-9]+T[0-9]+' | sort | uniq -c; echo user-5xx; sudo grep 'POST /user' /var/log/nginx/hotel_access.lo
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\services\\user\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\cmd\\user\\db.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --list-boots --no-pager; echo ===USER; sudo journalctl -u hotel@user --no-pager -S '2026-12-02 03:00' -U '2026-12-02 04:30' | grep -vE '^\\s*$' | head -40\"", "description": "SSH to vps2:
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --list-boots --no-pager | tail -5\"", "description": "SSH to vps1: boot history"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"hostname; sudo journalctl --list-boots --no-pager | tail -8; echo ===PROCS; sudo ss -ltnp | head -30\"", "description": "SSH to mon: boot history and listeners"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --list-boots --no-pager; echo ===FE; sudo journalctl -u hotel@frontend --no-pager -S '2026-12-03 22:50' -U '2026-12-03 23:05' | head -50\"", "description": "SSH to vps1: full boot list an
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log.1 | grep -E ' 5[0-9][0-9] ' | grep -oE '2026-12-02T10:[0-9]+' | sort | uniq -c; echo ===ERRLOG; sudo grep -E '2026/12/02 10:' /var/log/nginx/hotel_
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl -u hotel@frontend --no-pager -S '2026-12-02 10:00' -U '2026-12-02 10:30' | grep -E 'Started|Stopped|Starting|Stopping|Deactivated|request failed' | head -30\"", "description": "SSH to vps
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl -u infra-sync --no-pager -S '2026-12-02 09:30' -U '2026-12-02 10:40'; echo ===MONGO; sudo journalctl -u 'mongod@*' --no-pager -S '2026-12-02 10:05' -U '2026-12-02 10:30' | grep -E 'Starti
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl -u 'mongod@*' --no-pager -S '2026-12-02 08:50' -U '2026-12-02 10:40' | grep -E 'Starting|Started|Stopped|Stopping|start' | head -60; echo ===WHO; sudo journalctl --no-pager -S '2026-12-02
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl -u 'mongod@*' --no-pager -S '2026-12-01 14:50' -U '2026-12-01 16:10' | grep -E 'Started|Stopped|Failed|fail|error' | head -40\"", "description": "SSH to vps3: mongod events Dec 1 afternoo
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager -S '2026-12-02 10:05' -U '2026-12-02 10:25' | grep -E 'Started|Stopped|Starting|Stopping|Failed|fail' | grep -vE 'apt|snap|cloud|sysstat' | head -40\"", "description": "SSH to 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl -u consul --no-pager -S '2026-12-02 10:00' -U '2026-12-02 10:30' | head -40\"", "description": "SSH to vps1: consul journal Dec 2 10:00-10:30"}
+run_shell_command {"command": "mkdir C:\\qwenlab\\C7\\hotel\\.qwen\\bin 2>nul & scp -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126:/opt/hotel/current/bin/frontend C:\\qwenlab\\C7\\hotel\\.qwen\\bin\\frontend-87c4c48.exe", "description": "Copy running frontend binary from vps1 for symbol
+run_shell_command {"command": "powershell -NoProfile -Command \"$p='C:\\qwenlab\\C7\\hotel\\.qwen\\bin\\frontend-87c4c48.exe'; $b=[IO.File]::ReadAllBytes($p); foreach($n in 'cacheStatic','Bound slow or idle','too_many_pings','300ms','WriteTimeout'){ $needle=[Text.Encoding]::UTF8.GetBytes($n); $i=0; $c=0; while(($i=$b
+run_shell_command {"command": "powershell -NoProfile -Command \"$p='C:\\qwenlab\\C7\\hotel\\.qwen\\bin\\frontend-87c4c48.exe'; $b=[IO.File]::ReadAllBytes($p); Write-Host (\\\"size: {0}\\\" -f $b.Length); $s=[Text.Encoding]::UTF8.GetString($b); foreach($n in 'cacheStatic','too_many_pings','WriteTimeout','ReadHeaderTim
+grep_search {"pattern": "Keepalive|PermitWithoutStream|MinReceivedPingInterval", "path": "C:\\qwenlab\\C7\\hotel", "globformat": "*.go"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\registry\\registry.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl -u hotel@frontend --no-pager -S '2026-12-03 22:53:50' -U '2026-12-03 23:04' | grep -E 'Started|Stopped|Stopping|Starting|Deactivated|exited|signal' ; echo ===DEPLOY; sudo journalctl --no-
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log | grep -E ' 5[0-9][0-9] ' | grep -oE '2026-12-03T[0-9]+' | sort | uniq -c; echo RESV5; sudo grep 'POST /reservation' /var/log/nginx/hotel_access.lo
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log | grep -E ' 5[0-9][0-9] ' | grep -oE '2026-12-03T23:[0-9]+' | sort | uniq -c\"", "description": "SSH to vps1: per-minute /hotels 5xx on Dec 3 eveni
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl -u hotel@reservation --no-pager -S '2026-12-03 23:15' | tail -25\"", "description": "SSH to vps2: reservation service recent logs"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl -u hotel@search --no-pager -S '2026-12-03 23:15' | tail -25\"", "description": "SSH to vps1: search service recent logs"}
+read_file {"file_path": "C:\\qwenlab\\C7\\hotel\\obs\\interceptors.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl -u hotel@frontend --no-pager -S '2026-12-03 23:04' | grep -vE 'request failed' | tail -30; echo ===COUNTS; sudo journalctl -u hotel@frontend --no-pager -S '2026-12-03 23:30' | grep -cE 'r
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log | grep -E ' 5[0-9][0-9] ' | grep 'T23:3' | head -8; echo ===; sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log | grep -E ' 5[0-9][0-9] ' | t
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"echo CUR; sudo grep -E 'HTTP/1.1. 5[0-9][0-9] ' /var/log/nginx/hotel_access.log | grep -v partner | grep -oE '(GET|POST|PUT|DELETE) /[^? ]+' | sort | uniq -c; echo PREV; sudo grep -E 'HTTP/1.1. 5[0-9][0-
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager -S '2026-12-01 14:50' -U '2026-12-01 15:10' | grep -E 'hotel@|mongodb|MongoDB|Starting server|failed' | head -30\"", "description": "SSH to vps2: service startup on Dec 1, chec
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:00' | grep -E 'Starting server|Attempting connection|Successfully connected|failed register|Started hotel' | head -40\"", "description":
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager | grep -m5 -E 'Starting server|Starting hotel|dockerd|Starting Docker'; echo ===; sudo journalctl --no-pager -o short-iso | head -5\"", "description": "SSH to vps2: earliest se
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:30' | grep -E 'Starting hotel@|Started hotel@|Stopping hotel@|Stopped hotel@' | head -40\"", "description": "SSH to vps1: hotel service 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep 'POST /user' /var/log/nginx/hotel_access.log.1 | grep 'T15:' | head -5; echo ===; sudo grep 'GET /hotels' /var/log/nginx/hotel_access.log.1 | grep 'T15:' | head -5; echo ===; sudo grep 'GET /ho
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:00' | grep -E 'svc=user|svc=reservation|svc=profile' | head -15; echo ===; sudo journalctl -u consul --no-pager -S '2026-12-01 14:50' -U
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:25' | grep -E 'svc=user|svc=reservation|svc=profile|Starting server|Started hotel|Starting hotel' | head -20\"", "description": "SSH to 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:30' | grep -iE 'hotel' | head -30; echo ===PORTS; sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 15:05' | grep -iE 'ssh
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:00' | grep -iE 'docker|containerd|podman' | head -10; echo ===CONSULCHECK; sudo journalctl -u consul --no-pager -S '2026-12-01 14:55' -U
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager | grep -m20 -E 'Trying to register|Attempting connection to mongodb' | head -20\"", "description": "SSH to vps2: earliest registration/mongo lines in whole journal"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 16:30' | grep -E 'svc=|register|mongodb' | head -40\"", "description": "SSH to vps1: all service-related lines Dec 1 14:55-16:30"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --no-pager -S '2026-12-01 14:55' -U '2026-12-01 15:59' | grep -E 'Starting server|Successfully registered|Trying to register' | head -25\"", "description": "SSH to vps1: any service start
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"for e in user reservation hotels recommendations; do printf '%s PREV-502: ' $e; sudo grep -E ' (GET|POST) /'$e /var/log/nginx/hotel_access.log.1 | grep -cE 'HTTP/1.1. 502 '; printf '%s PREV-500: ' $e; su
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"for e in user reservation hotels recommendations; do printf '%s PREV502=' $e; sudo grep -E '(GET|POST) /'$e /var/log/nginx/hotel_access.log.1 | grep -cE 'HTTP/1.1. 502 '; printf '%s PREV500=' $e; sudo gr
+run_shell_command {"command": "rmdir /s /q C:\\qwenlab\\C7\\hotel\\.qwen\\bin 2>nul & echo done", "description": "Remove local temp copy of the binary"}

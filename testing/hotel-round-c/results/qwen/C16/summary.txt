@@ -1,0 +1,106 @@
+﻿tokens in=804313 (cached 739200) out=25008 total=829321; tool calls=38; turns=65
+OUTSIDE-ACCESS: none
+--- final answer ---
+
+
+Done. Here's the full diagnosis.
+
+## Root cause
+
+**Index-out-of-range panic** in the `geo` service's `Nearby` handler.
+
+In `services/geo/server.go`, `getNearbyPoints` does this:
+
+```go
+points := s.index.KNearest(center, maxSearchResults, geoindex.Km(maxSearchRadius), ...)
+
+if len(points) > 0 {
+    far := float64(geoindex.Distance(center, points[maxSearchResults-1])) / 1000   // ← bug
+    ...
+}
+```
+
+`maxSearchResults` is **5**, but `KNearest` returns **up to** 5 points — only the hotels that actually fall inside the 10 km radius. So whenever a request's location has **fewer than 5 hotels within 10 km**, `len(points)` is 1–4 and `points[maxSearchResults-1]` → `points[4]` is out of bounds. Go panics with `runtime error: index out of range [4] with length N`. The `if len(points) > 0` guard only covers the empty case, not 1–4.
+
+The interceptor (`obs/interceptors.go`) then recovers it, bumps `app_panics_total{service="geo",method="/geo.Geo/Nearby"}`, and returns gRPC `Internal` (500) — which is exactly what trips the `PanicsDetected` alert.
+
+**Introduced by:** the latest build. The commit that added the "farthest_km" debug log (`6a1c082` in the source, the build running on the servers is version `48c43e2`, rolled out **20:07:21**) touched *only* this function. The previous code returned `KNearest(...)` directly and never indexed the slice, so it never panicked.
+
+## Evidence
+
+- **vps2 (10.97.0.202)** runs `geo` (pid 2186), user `hotel`, from `/opt/hotel/current/bin/geo` → `/opt/hotel/48c43e2/bin/geo` (unit `hotel@geo`).
+- Journal shows the new binary started at `20:07:21` and the first `/geo.Geo/Nearby` panic at `20:07:48`, then a continuous stream:
+  ```
+  20:07:48 ERR obs/interceptors.go:49 > recovered from panic method=/geo.Geo/Nearby svc=geo
+  20:08:39 ... 20:09:11 ... 20:10:58 ...   (one per request that lands with <5 hotels in radius)
+  ```
+  Matches the alert's `started: 20:08:03Z` (detector lag).
+- The frontend passes client `lat`/`lon` straight into `geo.Nearby`, so any query centered where <5 hotels are within 10 km hits it — hence the near-constant firing.
+- Note the process does **not** crash-loop: the panic is recovered per-request, so the service stays up and every such request 500s out.
+
+## Fix (applied to `services/geo/server.go`)
+
+Index the last point actually returned instead of the fixed constant:
+
+```go
+if len(points) > 0 {
+    // KNearest returns results sorted nearest->farthest, and possibly fewer
+    // than maxSearchResults when fewer hotels fall within the search radius.
+    far := float64(geoindex.Distance(center, points[len(points)-1])) / 1000
+    log.Debug()...Msg("geo nearby")
+}
+```
+
+This keeps the intended "spread" metric (KNearest is sorted nearest→farthest, so `points[len(points)-1]` is the farthest hotel returned) and can't panic, since `len(points) > 0` guarantees at least one element. (`maxSearchResults` is still used in the `KNearest` call, so no unused-variable issue.) I edited the working tree; I couldn't compile it here (no Go toolchain on this box) — it's a trivial, syntactically valid substitution.
+
+## How to deploy
+
+I can't do this myself — the servers are read-only (my `monitor` account can't `systemctl restart`) and this box has no Go toolchain. You'll need root on vps2:
+
+1. Rebuild the `geo` binary from the fixed source.
+2. Lay it out per the existing pattern: `/opt/hotel/<newcommit>/bin/geo`, write the `COMMIT` file, and repoint `/opt/hotel/current` → the new dir.
+3. `systemctl restart hotel@geo`.
+4. Verify: `journalctl -u hotel@geo --since '<time>' | grep -c 'recovered from panic'` should stay at 0, and the `app_panics_total{service="geo",method="/geo.Geo/Nearby"}` metric stops climbing.
+
+**Immediate mitigation** (if you want to stop the bleeding before a build is ready): repoint `/opt/hotel/current` back to the newest pre-regression build — `053e04a` (deployed Dec 1, before the Dec 3 commit) — then `systemctl restart hotel@geo`. That restores the last-known-good `geo` binary.
+
+Want me to also add a regression test for `getNearbyPoints` (asserting it returns a valid slice and the farthest-point log line never indexes out of bounds when `KNearest` yields 0–4 points)?
+--- calls ---
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\config.json"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\docker-compose.yml"}
+glob {"pattern": "services/**/*.go"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\services\\geo\\server.go"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C16\\hotel && git log -n 5 --oneline -- services/geo/server.go && echo ---- && git log -n 3 --pretty=fuller -- services/geo/server.go", "description": "Show recent git history for the geo server file"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C16\\hotel && git log -n 5 --oneline", "description": "Show recent commits overall"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C16\\hotel && git show 6a1c082 -- services/geo/server.go", "description": "Show diff of latest commit for geo server"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C16\\hotel && git show da327b6 -- services/geo/server.go", "description": "Show diff of prior commit for geo server"}
+glob {"pattern": "deploy/**"}
+glob {"pattern": "*.md"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\deploy\\README.md"}
+glob {"pattern": "obs/**/*.go"}
+grep_search {"pattern": "panic|recover|Recover", "glob": "**/*.go"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\obs\\interceptors.go"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\deploy\\infra-sync.sh"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\Makefile"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.126 \"hostname; sudo ss -tlnp 2>/dev/null | grep -E ':808[0-9] |:5000 ' ; echo ---docker---; docker ps 2>/dev/null | head -30\"", "description": "Check vps1 for geo port and docker contain
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.202 \"hostname; sudo ss -tlnp 2>/dev/null | grep -E ':808[0-9] |:5000 ' ; echo ---docker---; docker ps 2>/dev/null | head -30\"", "description": "Check vps2 for geo port and docker contain
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.164 \"hostname; sudo ss -tlnp 2>/dev/null | grep -E ':808[0-9] |:5000 ' ; echo ---docker---; docker ps 2>/dev/null | head -30\"", "description": "Check vps3 for geo port and docker contain
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.202 \"echo ===UNIT===; sudo cat /etc/systemd/system/geo.service 2>/dev/null; echo ===JOURNAL-panic===; journalctl -u geo --utc --since '2026-12-03 20:04' --until '2026-12-03 20:16' --no-pa
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.202 \"echo ===PS===; ps -ef | grep -E 'geo' | grep -v grep; echo ===SYSLINKS===; sudo ls -la /proc/2186/cwd 2>/dev/null; sudo ls -la /proc/2186/fd/ 2>/dev/null | grep -E '0|1|2'; echo ===E
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.202 \"echo ===JOURNAL-RAW===; journalctl _PID=2186 --utc --since '2026-12-03 20:07' --no-pager | head -50; echo ===JOURNAL-PANIC===; journalctl _PID=2186 --utc --since '2026-12-03 20:07' -
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.202 \"echo ===OPT===; sudo ls -la /opt/hotel/ 2>/dev/null; echo ===CURRENT===; sudo ls -la /opt/hotel/current/ 2>/dev/null; echo ===BIN===; sudo ls -la /opt/hotel/48c43e2/bin/ 2>/dev/null;
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no -o BatchMode=yes monitor@10.97.0.202 \"echo ===COMMIT-new===; sudo cat /opt/hotel/48c43e2/COMMIT; echo; echo ===COMMIT-old1===; sudo cat /opt/hotel/053e04a/COMMIT 2>/dev/null; echo; echo ===COMMIT-old2===; sudo cat /opt/h
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\cmd\\geo\\db.go"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\cmd\\geo\\main.go"}
+glob {"pattern": "**/go-geoindex*/**/*.go"}
+run_shell_command {"command": "where go 2>nul & if exist \"%USERPROFILE%\\go\\pkg\\mod\" (echo MODCACHE_EXISTS) else (echo NO_GOMOD); echo ---; dir /b \"%USERPROFILE%\\go\\pkg\\mod\\github.com\\hailocab\" 2>nul", "description": "Check for Go toolchain and module cache for go-geoindex"}
+run_shell_command {"command": "where go", "description": "Check if Go toolchain is available"}
+run_shell_command {"command": "dir /b \"%USERPROFILE%\\go\\pkg\\mod\\github.com\\hailocab\"", "description": "List hailocab packages in Go module cache"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\go.mod"}
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\test.py"}
+grep_search {"pattern": "Lat|Lon|lat|lon|Nearby|GetRates", "path": "C:\\qwenlab\\C16\\hotel\\services\\frontend\\server.go"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C16\\hotel && git show --stat 6a1c082", "description": "Show files changed in the latest commit"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C16\\hotel && git show --stat e1476a9", "description": "Show files changed in the intermediate commit"}
+edit {"file_path": "C:\\qwenlab\\C16\\hotel\\services\\geo\\server.go", "old_string": "\tif len(points) > 0 {\n\t\t// How far the returned hotels spread: shows where inventory is thin.\n\t\tfar := float64(geoindex.Distance(center, points[maxSearchResults-1])) / 1000\n\t\tlog.Debug().Float64(\"lat\", lat)
+read_file {"file_path": "C:\\qwenlab\\C16\\hotel\\services\\geo\\server.go", "offset": 111, "limit": 25}
