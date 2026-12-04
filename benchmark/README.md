@@ -116,11 +116,26 @@ B2 120k tokens / 2 min, no memory 103k / 2.7 min.
 How it finds code without a map: names in the alert or question match folder names (`services/<name>/`),
 logs print file:line and method names, and `ls`, `systemctl` and `journalctl` find the log locations.
 
-## Side-by-side run (SBS, in progress)
+## Side-by-side run (SBS): the fair memory test
 
 Two vpsmon copies on mon at the same time on the same live system: `vpsmon` with the B2 memory (investigations and
 cheatsheet notes removed) and `vpsmon2` with none. Alertmanager sends every alert to both; every question goes to both
-at the same moment. Answer key: `results/SBS/answer-key.md`. Script: `scripts/sbs.sh`. Results will be added here.
+at the same moment. Answer key: `results/SBS/answer-key.md`. Script: `scripts/sbs.sh`.
+Full write-up: `results/SBS/comparison.md`.
+
+| Bug | With memory | Without memory |
+|---|---|---|
+| C8 + A (alerts) | both full, 547k tokens, 19 min | both full, 1.46M tokens, 65 min |
+| B | full, 160k, 5.5 min | full, 94k, 2.1 min |
+| C11 | missed (blamed C8), 788k | missed (blamed C8), 926k |
+| C9 | full, 228k, 10.5 min | full, 104k, 4.4 min |
+| C5 (health review) | **found**, 314k | missed, 146k |
+| **Total** | **5 of 6, 2.04M tokens** | **4 of 6, 2.81M tokens** |
+
+Memory found one more bug (C5) and used ~27% fewer tokens, almost all saved on the first alert bundle, where it
+made no graph calls (the L1 map and system.md are always in its prompt). On questions that name a service, no
+memory was cheaper. C11 is masked by C8 for both. Without the memory build the agent built its own notes and
+reused them from the third question on. One run: indicative only.
 
 ## Files
 
@@ -129,4 +144,5 @@ at the same moment. Answer key: `results/SBS/answer-key.md`. Script: `scripts/sb
   (`memory/MEMORY.md`), and the scripts' own logs.
 - `results/timeline.log`: the whole day, timestamped.
 - `results/B2-nomem`: the no-memory run (answer key, run log, 4 investigations).
+- `results/SBS`: the side-by-side run (answer key, comparison, run log, `mem/invs` and `nomem/invs`).
 - `scripts/`: the harness (`build2.sh` is the B2 run, `nomem.sh` the no-memory run, `sbs.sh` the side-by-side run). Secret values in the data were replaced with `[REDACTED]`.
