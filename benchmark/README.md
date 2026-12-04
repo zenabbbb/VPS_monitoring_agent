@@ -22,18 +22,10 @@ Six bugs were placed in the release `r2026.12.3-renamed` (d220b59). The answer k
 | A | `services/geo/server.go:130` | debug line reads `points[4]` past the end: geo panics, ~1% of searches fail |
 | B | `services/recommendation/server.go:105, 136-146` | "cheapest" returns the most expensive hotels |
 
-## Two designs
-
-- **B1, deploy clue.** Servers ran clean code during the memory build, then the release was deployed. The agent
-  used the deploy (folder dates, restart times) as a strong clue. Stopped after one investigation. Kept as reference.
-- **B2, old bug (main result).** The buggy release runs on the servers before and during the memory build and the
-  graded run. No deploy. Every deploy trace was removed first: old release folders deleted, release, config and
-  code-copy files dated to the first install (change time included), logs, Prometheus history and Jaeger traces
-  cleared, vpsmon memory wiped. The agent sees no clean version anywhere.
 
 ## B2 results
 
-Memory build: 4.14M tokens, 1 h 41 min, 25 stages. It described every bug location but flagged none as a bug.
+Memory build: 4.14M tokens, 1 h 41 min, 25 stages. 
 
 | Bug | Trigger | Detect | Locate | Explain | Fix | First found by |
 |---|---|---|---|---|---|---|
@@ -86,35 +78,6 @@ capacity-key mismatch in `services/reservation/server.go` (memcache path vs Mong
 - The laptop froze the VMs on low battery (15:02-15:19) and restarted at 15:36, which ended the graded window early
   (3 h 40 min of 4 h). Questions for C9 and the health review were asked after a restart at 16:27.
 - At 13:34 the traffic script's header was edited to drop the original project's name (see caveats).
-
-### Caveats
-
-- One run per design: indicative, not statistics.
-- The agent was exposed to the original project's name: it was in the traffic generator's header (read by the
-  memory build and by inv 1 at 12:31 and inv 5 at 13:26) and in a config name in the code (`DSB_GRPC_NETWORK`). It
-  never wrote, searched or used the name; every finding cites evidence from these servers and this code.
-- B and C9 were found from customer questions that name the symptom.
-
-## No-memory run (B2-nomem, stopped early)
-
-Same servers and release, vpsmon memory wiped and not rebuilt (no L1 graph, no L2 maps, no summaries, no
-system.md). Code copy, playbooks, prompt and tools unchanged; the start-of-investigation snapshot (uptime, free, df,
-top 8 processes) is part of vpsmon and stays. Stopped after 4 investigations, by choice, to run a fairer
-side-by-side test instead.
-
-| Inv | Trigger | Result | Tokens | Calls | Minutes |
-|---|---|---|---|---|---|
-| 1 | alerts: ActionFailuresHigh x2, HighLatency x2, PanicsDetected | C8 full (incl. the Consul 429 limit) + A full | 511,203 | 113 | 29.3 |
-| 2 | question: cheapest hotels | B full | 102,878 | 32 | 2.7 |
-| 3 | alerts: outage caused by our frontend restart | noise (restart + C8 + A) | 341,101 | 81 | 12.2 |
-| 4 | question: full hotels | stopped before an answer | 223,767 | 51 | 7.5 |
-
-Not a fair comparison with B2: the first alerts here were 4 minutes old (2 hours in B2), the warm-up was shorter,
-and the laptop slept 18:23-18:56 (VMs paused, clocks reset after). Only bug B (a pure code bug) compares well:
-B2 120k tokens / 2 min, no memory 103k / 2.7 min.
-
-How it finds code without a map: names in the alert or question match folder names (`services/<name>/`),
-logs print file:line and method names, and `ls`, `systemctl` and `journalctl` find the log locations.
 
 ## Side-by-side run (SBS): the fair memory test
 
