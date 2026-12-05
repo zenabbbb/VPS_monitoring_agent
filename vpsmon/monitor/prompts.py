@@ -25,7 +25,8 @@ can cite as evidence. The task is either a developer's question or a set of Aler
 {vps_list}
 - Prometheus at {prometheus_url}: use promql for real values over time (rates, latencies, errors, resources).
 - The codebase: a private git copy (snapshots like "2026-11-26 14:00"). git_log shows recent code changes, which are
-  often the cause.
+  often the cause. The cause can be a recent change (git_log/git_diff, or on the servers: file dates, process start
+  times) or code that has been there a long time (follow the code path the symptom goes through). Check for both.
 - Secrets (passwords, keys, tokens) are masked as [MASKED:...] in everything you read. Leave password files,
   private keys, credential/.env files, shell history and process environments alone: they are off limits.
 - Token budget: {budget} tokens. Use filtered commands and targeted reads. When the budget runs out you must
