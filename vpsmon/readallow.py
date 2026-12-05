@@ -163,30 +163,142 @@ def _find(c: SimpleCommand) -> str | None:
     return None
 
 
+# Options that take a value, per docker (sub)command word, so the value is not mistaken for a subcommand or a
+# container: in "docker compose -p shop ps", "shop" is the project. The same letter means different things per
+# command (-f: compose file, ps/images/events filter, inspect format, logs follow), so it is looked up by the
+# command word it belongs to. An option not listed here is treated as a flag; if it really takes a value, that value
+# is then read as a word, and the command is refused (never allowed by mistake).
+DOCKER_VALUE_OPTS: dict[str, set[str]] = {
+    "compose": {"-p", "--project-name", "-f", "--file", "--project-directory", "--env-file", "--profile", "--ansi",
+                "--progress", "--parallel"},
+    "ps": {"-f", "--filter", "--format", "-n", "--last", "--status"},
+    "ls": {"-f", "--filter", "--format"}, "list": {"-f", "--filter", "--format"},
+    "images": {"-f", "--filter", "--format"},
+    "inspect": {"-f", "--format", "--type"},
+    "logs": {"--since", "--until", "-n", "--tail", "--index"},
+    "events": {"-f", "--filter", "--format", "--since", "--until"},
+    "stats": {"--format"}, "history": {"--format"}, "df": {"--format"}, "top": set(), "port": set(),
+    "diff": set(), "version": {"-f", "--format"}, "info": {"-f", "--format"},
+    "config": {"--format", "-o", "--output", "--hash"},
+    # never allowed in reads; listed so the write flow reads their targets right (restart -t 10 web, kill -s HUP web)
+    "restart": {"-t", "--timeout", "-s", "--signal"}, "kill": {"-s", "--signal"},
+}
+DOCKER_GROUPS = {"container", "image", "network", "volume", "system", "compose"}
+# docker <group> <word> -> the plain docker word it equals (docker container logs = docker logs, ...)
+DOCKER_ALIASES = {("container", "list"): "ps", ("container", "ls"): "ps", ("image", "ls"): "images",
+                  ("image", "list"): "images", ("system", "info"): "info", ("system", "events"): "events"}
+
+
+def docker_words(argv: list[str]) -> tuple[list[str], list[str], list[tuple[str, str | None]]]:
+    """Split a docker/podman argv (without the program) into (words, flags, options with their values).
+    'docker compose -p shop logs --tail 50 web' -> words [compose, logs, web], options [(-p, shop), (--tail, 50)]."""
+    words: list[str] = []
+    flags: list[str] = []
+    opts: list[tuple[str, str | None]] = []
+    key = ""            # the command word whose options apply: one of the first words, never a container name
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            words += argv[i + 1:]
+            break
+        if a.startswith("-") and a != "-":
+            if "=" in a and a.startswith("--"):
+                k, v = a.split("=", 1)
+                opts.append((k, v))
+            elif a in DOCKER_VALUE_OPTS.get(key, set()) and i + 1 < len(argv):
+                opts.append((a, argv[i + 1]))
+                i += 1
+            else:
+                flags.append(a)
+        else:
+            words.append(a)
+            if a in DOCKER_VALUE_OPTS and (len(words) == 1 or (len(words) == 2 and words[0] in DOCKER_GROUPS)):
+                key = a
+        i += 1
+    return words, flags, opts
+
+
+def _prints_whole_config(f: str) -> bool:
+    """A Go template that prints a container's whole config (or the whole object) as plain text, which includes the
+    environment unmasked: {{.Config}}, {{.ContainerConfig}}, {{.}}. The json forms are masked, so they are fine."""
+    for m in re.finditer(r"(\bjson\s+)?(?:\.(?:Container)?Config\b(?!\.)|(?<![\w\])\.])\.(?=[\s})]))", f):
+        if not m.group(1):
+            return True
+    return False
+
+
+def _docker_follows(flags: list[str]) -> bool:
+    return any(f in FOLLOW_FLAGS or f.startswith("--follow") or (not f.startswith("--") and "f" in f[1:])
+               for f in flags)
+
+
 def _docker(c: SimpleCommand) -> str | None:
-    args = [a for a in c.argv[1:] if not a.startswith("-")]
-    if not args:
-        return "docker needs a subcommand"
-    sub = args[0]
-    fmts = [a for i, a in enumerate(c.argv[1:], 1) if a.startswith("--format=") or c.argv[i - 1] in ("-f", "--format")]
-    if sub != "ps" and (any("env" in f.lower() for f in fmts) or any(".Env" in a for a in c.argv[1:])):
-        return "docker: format strings that print environment variables are not allowed (they hold secrets)"
-    if sub in ("ps", "inspect", "images", "version", "info", "stats", "top", "port"):
-        if sub == "stats" and "--no-stream" not in c.argv:
-            return "docker stats needs --no-stream"
+    """Read-only docker/podman: list, inspect, stats, top, port, images, history, diff, disk use, events in a closed
+    window; logs only for the monitoring agent. Nothing that changes, runs or follows forever."""
+    argv = c.argv[1:]
+    if argv in (["--version"], ["-v"], ["version"]):
         return None
-    if sub in ("container", "image", "network", "volume", "compose") and len(args) > 1:
-        if args[1] in ("ls", "list", "ps", "inspect", "config" if sub == "compose" else "_"):
-            if sub == "compose" and args[1] == "config":
-                return "docker compose config prints resolved secrets; read the compose file instead"
-            return None
-    if sub == "logs" and LOG_MODE.get():
-        if any(a in FOLLOW_FLAGS for a in c.argv[1:]):
+    if argv and argv[0].startswith("-"):
+        return "docker: options before the subcommand (other hosts, contexts or configs) are not allowed"
+    words, flags, opts = docker_words(argv)
+    if not words:
+        return "docker needs a subcommand"
+    sub, rest = words[0], words[1:]
+    compose = sub == "compose"
+    if compose:
+        if not rest:
+            return "docker compose needs a subcommand"
+        sub = rest[0]
+    elif sub in DOCKER_GROUPS:
+        if not rest:
+            return f"docker {sub} needs a subcommand"
+        sub = DOCKER_ALIASES.get((words[0], rest[0]), rest[0])
+        if words[0] == "system" and sub not in ("df", "info", "events"):
+            return f"docker system {sub} is not allowed"
+    # every template counts, whichever option carries it (a value we did not attribute is still checked)
+    fmt_vals = [v or "" for k, v in opts if k == "--format" or (k == "-f" and sub in ("inspect", "version", "info"))]
+    fmt_vals += [a for a in argv if "{{" in a and a not in fmt_vals]
+    if sub != "ps" and (any("env" in f.lower() for f in fmt_vals) or any(".Env" in a for a in argv)):
+        return "docker: format strings that print environment variables are not allowed (they hold secrets)"
+    if sub != "ps" and any(_prints_whole_config(f) for f in fmt_vals):
+        return ("docker: this format prints the whole config as plain text, environment included; use "
+                "{{json .Config}} (masked) or single fields like {{.Config.Image}}")
+    if sub == "logs":
+        if not LOG_MODE.get():
+            return "docker logs is log content; record the log source instead"
+        if _docker_follows(flags):
             return "docker logs -f never ends; use --since/--tail"
         return None
-    if sub == "logs":
-        return "docker logs is log content; record the log source instead"
-    return f"docker {sub} is not allowed"
+    if sub == "events":
+        keys = {k for k, _ in opts}
+        if "--since" not in keys or "--until" not in keys:
+            return "docker events needs both --since and --until (without --until it never ends)"
+        return None
+    if sub == "stats":
+        if "--no-stream" not in flags:
+            return "docker stats needs --no-stream"
+        return None
+    if compose:
+        if sub in ("ls", "ps", "top", "images", "version"):
+            return None
+        if sub == "config":
+            if set(flags) & {"--services", "--volumes", "--profiles", "--images", "--networks"} and \
+                    not {"-o", "--output"} & ({k for k, _ in opts} | set(flags)):
+                return None
+            return ("docker compose config prints resolved secrets; use --services (names only) or read the compose "
+                    "file instead")
+        return f"docker compose {sub} is not allowed"
+    if sub in ("ps", "inspect", "images", "version", "info", "top", "port", "history", "diff", "df") or \
+            (words[0] in DOCKER_GROUPS and sub in ("ls", "list")):
+        return None
+    return f"docker {' '.join(words[:2]) if words[0] in DOCKER_GROUPS else sub} is not allowed"
+
+
+def _docker_compose_v1(c: SimpleCommand) -> str | None:
+    """docker-compose / podman-compose (the separate program): same rules as 'docker compose'."""
+    return _docker(SimpleCommand(argv=["docker", "compose"] + c.argv[1:], sudo=c.sudo, redirects=c.redirects,
+                                 piped_in=c.piped_in, piped_out=c.piped_out))
 
 
 JOURNAL_FIELDS = {"_SYSTEMD_UNIT", "_SYSTEMD_USER_UNIT", "SYSLOG_IDENTIFIER", "_COMM", "_EXE", "UNIT", "_TRANSPORT",
@@ -569,7 +681,7 @@ RULES: dict[str, Callable[[SimpleCommand], str | None]] = {
     "ps": _ps, "pgrep": _any, "ss": _ss, "netstat": _any, "lsof": _any, "ip": _ip, "top": _top, "pstree": _any,
     "systemctl": _systemctl, "journalctl": _journalctl, "crontab": _crontab, "loginctl": _subcommands({"list-sessions", "show-session"}),
     # containers
-    "docker": _docker, "podman": _docker,
+    "docker": _docker, "podman": _docker, "docker-compose": _docker_compose_v1, "podman-compose": _docker_compose_v1,
     # packages and versions
     "dpkg": _dpkg, "dpkg-query": _any, "apt": _apt, "apt-cache": _apt, "rpm": _rpm,
     "pip": _pip, "pip3": _pip, "nginx": _nginx,

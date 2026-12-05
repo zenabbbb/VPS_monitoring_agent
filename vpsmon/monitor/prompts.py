@@ -200,7 +200,8 @@ Each tool has one purpose. Every result ends with a ref like [ref E7]; your repo
 - run_script: small analysis scripts over the code copy (read-only sandbox, no network; it cannot see earlier tool
   output), e.g. list all routes or find every place that calls X.
 - read_log: read a log by time window, pattern or level, or the newest lines; mode=patterns groups repeated errors,
-  mode=count shows when they happened. It refuses a big log you don't narrow, so narrow it.
+  mode=count shows when they happened. It refuses a big log you don't narrow, so narrow it. A container's own log:
+  source=docker:<container or compose service>; the answer starts with its state, restarts and last exit code.
 - ssh_read: other read-only commands on a server (allowlisted, checked by Jev). Keep output small.
 - prometheus_query: see which targets and metric names exist; use it before writing promql.
 - promql: instant query, or a range with start (e.g. "-1h") and optional end/step.

@@ -43,6 +43,14 @@ _PATTERNS: list[tuple[str, re.Pattern, str | None]] = [
     ("bearer", re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}"), r"\1 [MASKED:token]"),
     # scheme://user:password@host  -> keep user and host
     ("url_password", re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]+:)([^\s@/]+)(@)"), r"\1[MASKED:password]\3"),
+    # the same without a scheme, as many apps take a database address: user:password@host[:port]
+    # (e.g. DbAddress=app:pw@db:27017/?authSource=admin). Not image digests (nginx:1.25@sha256:...), log
+    # levels (INFO:root@host) or mailto: links.
+    ("addr_password", re.compile(
+        r"(?<![\w.:/@%-])(?!(?:mailto|INFO|DEBUG|WARN|WARNING|ERROR|CRITICAL|FATAL|TRACE|NOTICE):)"
+        r"([A-Za-z_][\w.-]{0,63}:)(?!\[MASKED)([^\s@/\"'<>,;{}]{1,200})"
+        r"(@(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9][\w.-]*)(?::\d{1,5})?)(?=[/\s\"',;)?}\]]|$)"),
+        r"\1[MASKED:password]\3"),
     # key = value / key: value / "key": "value" / KEY=value
     ("assignment", re.compile(
         r"(?i)(\b[\w.-]*" + _KEYWORDS + r"[\w.-]*\b[\"']?\s*(?:=|:|=>)\s*)([\"']?)([^\s\"',;}{]{4,})(\2)"),

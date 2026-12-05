@@ -1,13 +1,15 @@
 """Which folders under /home belong to the app on each server.
 
 Home folders may hold personal files, so the agents may list /home but read inside it only in the app's folders:
-- detected by vpsmon (not by the agent): the working folders of programs listening on a port, and the
-  `directory=` / `WorkingDirectory=` of supervisord and systemd services, when they are under /home;
+- detected by vpsmon (not by the agent): the working folders of programs listening on a port, the
+  `directory=` / `WorkingDirectory=` of supervisord and systemd services, and for containers the compose project
+  folder and the host folders mounted into them, when they are under /home;
 - plus the folders the user lists per server in settings (server > app folders).
 """
 from __future__ import annotations
 
 import posixpath
+import re
 import time
 
 from . import config, ssh
@@ -23,6 +25,18 @@ DETECT = ("sh -c 'for p in $(ss -tlnpH 2>/dev/null | grep -o \"pid=[0-9]*\" | cu
           "printf \"%s|%s\\n\" \"$(cat /proc/$p/comm 2>/dev/null)\" \"$(readlink /proc/$p/cwd 2>/dev/null)\"; done; "
           "grep -rhs \"^directory *=\" /etc/supervisor 2>/dev/null; "
           "grep -rhs \"^WorkingDirectory=\" /etc/systemd/system /lib/systemd/system 2>/dev/null'")
+# Containers: a non-root login user can't see the pids of root's processes in ss, so containers are found through
+# docker itself (sudo if allowed, else the docker group): the compose project folder (where the compose file and
+# usually the code are) and the host folders bind-mounted into the containers.
+_DOCKER_FMT = ('{{with index .Config.Labels "com.docker.compose.project.working_dir"}}docker|{{.}}{{"\\n"}}{{end}}'
+               '{{range .Mounts}}{{if eq .Type "bind"}}docker|{{.Source}}{{"\\n"}}{{end}}{{end}}')
+# the first form that works and lists containers: sudo docker, docker (docker group), then the same with podman
+DOCKER_DETECT = ("for d in 'sudo -n docker' docker 'sudo -n podman' podman; do "
+                 "ids=$($d ps -q 2>/dev/null) && [ -n \"$ids\" ] && "
+                 f"$d inspect --format '{_DOCKER_FMT}' $ids 2>/dev/null && break; done; true")
+# host folders mounted into a container that hold keys or credentials are never app folders
+SECRET_MOUNT = re.compile(r"(?i)/(?:\.ssh|\.gnupg|\.aws|\.docker|\.kube|\.config/gcloud|secrets?|private|certs?|"
+                          r"keys?|credentials?)(?:/|$)")
 _cache: dict[str, tuple[float, list[str]]] = {}
 
 
@@ -40,7 +54,7 @@ def parse(output: str) -> list[str]:
         line = line.strip()
         if "|" in line and not line.startswith(("directory", "WorkingDirectory")):
             prog, _, cwd = line.partition("|")
-            if prog in SKIP_PROGRAMS:
+            if prog in SKIP_PROGRAMS or (prog == "docker" and SECRET_MOUNT.search(cwd.strip())):
                 continue
             f = _home_folder(cwd)
         elif line.startswith("directory") and "=" in line:
@@ -55,6 +69,7 @@ def parse(output: str) -> list[str]:
 
 
 async def detect(vps: str) -> list[str]:
+    found: set[str] = set()
     for cmd in ("sudo -n " + DETECT, DETECT):
         try:
             r = await ssh.run(vps, cmd, timeout=30)
@@ -62,8 +77,15 @@ async def detect(vps: str) -> list[str]:
             continue
         out = r.stdout if hasattr(r, "stdout") else str(r)
         if out and ("|" in out or "irectory" in out):
-            return parse(out)
-    return []
+            found.update(parse(out))
+            break
+    try:
+        r = await ssh.run(vps, DOCKER_DETECT, timeout=30)
+        out = r.stdout if hasattr(r, "stdout") else ""
+        found.update(parse("\n".join(l for l in (out or "").splitlines() if l.startswith("docker|"))))
+    except Exception:
+        pass
+    return sorted(found)
 
 
 def configured(vps: str) -> list[str]:

@@ -263,19 +263,24 @@ def _service(c: SimpleCommand, eff: Effects) -> bool:
     if n in ("apachectl", "apache2ctl") and a and a[0] in ("graceful", "restart"):
         eff.services.append({"action": a[0], "target": "apache", "via": n})
         return True
-    if n in ("docker", "podman") and a:
-        if a[0] == "restart" and len(a) > 1:
-            for t in a[1:]:
+    if n in ("docker", "podman", "docker-compose", "podman-compose") and a:
+        # option values (compose -p NAME, restart -t 10) are not targets
+        w = readallow.docker_words(c.argv[1:])[0]
+        if n.endswith("-compose"):
+            w = ["compose"] + w
+        if w[:1] == ["container"]:
+            w = w[1:]
+        if w[:1] == ["restart"] and len(w) > 1:
+            for t in w[1:]:
                 eff.services.append({"action": "restart", "target": t, "via": n})
             return True
-        if a[:2] == ["compose", "restart"]:
-            eff.services.append({"action": "restart", "target": " ".join(a[2:]) or "(compose project)", "via": "docker compose"})
+        if w[:2] == ["compose", "restart"]:
+            eff.services.append({"action": "restart", "target": " ".join(w[2:]) or "(compose project)", "via": "docker compose"})
             return True
-        if a[0] == "kill" and "HUP" in " ".join(c.argv) and len(a) > 1:
-            eff.services.append({"action": "reload (SIGHUP)", "target": a[-1], "via": n})
+        if w[:1] == ["kill"] and "HUP" in " ".join(c.argv) and len(w) > 1:
+            eff.services.append({"action": "reload (SIGHUP)", "target": w[-1], "via": n})
             return True
-        eff.blocked.append(f"{n} {a[0]} is not allowed")
-        return True
+        return False        # not a restart: a read (docker ps, inspect...) passes the read rules, anything else is blocked
     if n == "supervisorctl" and a and a[0] in ("restart", "update", "reread"):
         eff.services.append({"action": a[0], "target": " ".join(a[1:]) or "(all)", "via": n})
         return True

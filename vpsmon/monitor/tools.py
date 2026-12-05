@@ -62,7 +62,8 @@ def definitions(has_search: bool = True) -> list[dict]:
                  "traces) belong to the timed line above. Long output keeps the first and the newest entries.",
                  {"vps": {**S, "description": "server name"},
                   "source": {**S, "description": "a file (/var/log/app/worker.log, also .1 or .gz), journal:<systemd "
-                             "unit> or docker:<container>; leave out to list known sources"},
+                             "unit> or docker:<container> (a compose service name works too); leave out to list "
+                             "known sources and the server's containers"},
                   "service": {**S, "description": "with no source: list this service's log sources"},
                   "since": {**S, "description": "'-1h', '-30m', '10:04' (server time today), '2026-11-30 10:04'"},
                   "until": {**S, "description": "same forms; default now"},
@@ -396,7 +397,8 @@ def _source(name: str, a: dict) -> tuple[str, str]:
     g = lambda k: str(a.get(k) or "")
     if name == "ssh_read":
         c = g("command")
-        kind = "log" if re.search(r"journalctl|/var/log|\.log\b|docker logs|dmesg", c) else \
+        kind = "log" if re.search(r"journalctl|/var/log|\.log\b|(docker|podman)(-compose| compose| container)? logs|dmesg",
+                                  c) else \
             "config" if re.search(r"\b(cat|grep|sed|head|tail)\b.*(/etc/|\.conf|\.ya?ml|\.ini|\.cfg|\.toml)", c) \
             else "command"
         return f"ssh {g('vps')}: {c}", kind
