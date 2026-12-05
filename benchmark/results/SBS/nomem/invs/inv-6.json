@@ -1,0 +1,1220 @@
+{
+ "id": 6,
+ "title": "Recurring frontend userCli() consul connection leak: login/reserve 100% fail, /user & /reservation ~29s",
+ "trigger": "alertmanager",
+ "question": null,
+ "status": "done",
+ "verdict": "root_cause",
+ "confidence": 0.95,
+ "summary": "All four alerts (login 100% fail, reserve 100% fail, /user p95 29s, /reservation p95 28.7s) are one recurrence of a known frontend bug: userCli() (services/frontend/server.go:170-180) dials a fresh gRPC connection and consul blocking-query watch for srv-user on every /user and /reservation request and never assigns s.userClient, so the connection is never reused or closed. A manual restart of hotel@frontend at 23:38:59 (the known temporary workaround) reset the counter \u2014 CheckUser was 100% OK for ~10 minutes \u2014 but the leak re-accumulated to 201 established connections to consul:8500, the consul agent began 429ing the resolver (first 429 from the new process at 23:49:06), CheckUser became 100% Canceled from ~23:50, and the alerts re-fired at 23:51. The user service on vps2 is healthy (no errors in window) and no code changed (binaries dated Dec 2); the 429s are self-inflicted by the frontend's own connection pileup. Impact: logins and reservations (and every auth-checked route) fail or hang ~29s until the nginx 30s read timeout, while non-auth routes (/ , /hotels, /recommendations) stay sub-20ms.",
+ "evidence": [
+  {
+   "ref": "E31",
+   "detail": "services/frontend/server.go:170-180: userCli() checks 'if s.userClient != nil' but never assigns s.userClient and never closes the conn; unlike initProfileClient/initReservation which cache. Every /user and /reservation request therefore dials a fresh gRPC conn + consul blocking-query watch for srv-user.",
+   "supports": "Root cause: per-request leak of gRPC connections and consul watches is in the code",
+   "checked": true,
+   "note": "quote not found in E31",
+   "source": "code: services/frontend/server.go from line 155",
+   "kind": "code",
+   "quote": "func (s *Server) userCli() (user.UserClient, error) { if s.userClient != nil { return s.userClient, nil }",
+   "quote_found": false
+  },
+  {
+   "ref": "E33",
+   "detail": "vps1 'ss -tn state established ( dport = :8500 )' | wc -l = 201 established connections from frontend to consul \u2014 the leak re-accumulated after the 23:38:59 restart",
+   "supports": "Current state of the leak matches the ~200-conn threshold that makes consul 429 the resolver",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: ss -tn state established '( dport = :8500 )' | wc -l; echo ---; ss -tn state established '( sport = :5000 )' | wc -l",
+   "kind": "command",
+   "quote": "201",
+   "quote_found": true
+  },
+  {
+   "ref": "E38",
+   "detail": "frontend journal: new PID 31980 first 429 'Your IP is issuing too many concurrent connections' at 23:49:06; old PID 15576 logged 238789 such 429 lines in 23:30-23:56 window and was stopped at 23:38:47 (the manual restart workaround)",
+   "supports": "Leak re-closed in ~12 min after the workaround restart, matching alert onset ~23:50",
+   "checked": true,
+   "note": "quote not found in E38",
+   "source": "ssh vps1: journalctl -u hotel@frontend --since '2026-12-03 23:39' --until '2026-12-03 23:56' --no-pager | grep '429' | head -n 1",
+   "kind": "log",
+   "quote": "Dec 03 23:49:06 vps1 frontend[31980]: ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user'... 429",
+   "quote_found": false
+  },
+  {
+   "ref": "E34",
+   "detail": "grpc_client_requests_total{service=\"frontend\",method=\"/user.User/CheckUser\"}: after reset at 23:39, OK climbed 15\u2192191 by 23:49, then Canceled rose 20\u219292 by 23:56 while OK stayed flat at 191 \u2014 every CheckUser since ~23:50 is Canceled (100% fail)",
+   "supports": "login/reserve fail 100% because CheckUser auth is 100% Canceled; also explains alerts #6/#7",
+   "checked": true,
+   "note": "quote not found in E34",
+   "source": "promql: sum by (code) (grpc_client_requests_total{service=\"frontend\",method=\"/user.User/CheckUser\"}) [2026-12-03T23:36:00Z .. 2026-12-03T23:56:00Z]",
+   "kind": "metric",
+   "quote": "{code=Canceled}: 23:50:00=20 23:51:00=27 ... 23:56:00=92 ; {code=OK}: flat 191 from 23:50",
+   "quote_found": false
+  },
+  {
+   "ref": "E36",
+   "detail": "p95 latency: /user 29s and /reservation 28-29s before restart, 0.009-0.02s during 23:44-23:49 (post-restart), back to 25.6-29s from 23:50 onward; all other routes (/ , /hotels, /recommendations) flat at <20ms",
+   "supports": "Matches alert #8/#9 exactly; only the auth-dependent routes degrade \u2014 consistent with resolver 429 stalling CheckUser, not a global problem",
+   "checked": true,
+   "note": "quote not found in E36",
+   "source": "promql: histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{service=\"frontend\"}[5m]))) [2026-12-03T23:36:00Z .. 2026-12-03T23:56:00Z]",
+   "kind": "metric",
+   "quote": "{route=/user}: 23:48:00=0.009077 23:50:00=25.6 23:54:00=29",
+   "quote_found": false
+  },
+  {
+   "ref": "E39",
+   "detail": "frontend process 31980 started ~23:38:59 (uptime 16:26 at 23:55:25); hotel@user on vps2: no warning/error entries 23:36-23:56; all vps2 hotel binaries dated 2026-12-02 17:25 (no recent change)",
+   "supports": "Rules out user-service outage and new deploy; only state change in window is the 23:38:59 frontend restart (workaround)",
+   "checked": true,
+   "note": "quote not found in E39",
+   "source": "ssh vps2: ls -la /opt/hotel/; stat -c '%y %n' /opt/hotel/d220b59/bin/* 2>/dev/null | head; echo ---; ls -la /opt/hotel/current/bin/ 2>/dev/null | head -n 15",
+   "kind": "command",
+   "quote": "31980 hotel 16:26 frontend",
+   "quote_found": false
+  }
+ ],
+ "recommendation": "Fix services/frontend/server.go:170-180: assign and cache the client once, as the other init* methods do \u2014 e.g. initUserClient(name string) error { conn, err := s.getGprcConn(name); ...; s.userClient = user.NewUserClient(conn); return nil }, called once at startup like initReservation (server.go:182-189), and keep userCli() as the cached accessor; close the conn on server shutdown. Do not rely on restarting hotel@frontend \u2014 the 23:38:59 restart only bought ~12 minutes (conns re-built to 201 by 23:49, CheckUser 100% Canceled by 23:50-23:51, alerts re-fired). After deploying the fix, verify 'ss -tn state established ( dport = :8500 )' on vps1 stays at a single-digit steady state and CheckUser Canceled stops growing.",
+ "services": [
+  "frontend",
+  "user",
+  "consul",
+  "reservation"
+ ],
+ "token_budget": 2000000,
+ "tokens_used": 81042,
+ "tokens_raw": 372045,
+ "tokens_cached": 323336,
+ "group_key": "{}:{}",
+ "memory_used": [
+  {
+   "kind": "cheatsheet",
+   "id": "4",
+   "label": "Cheatsheet: Hotel stack health review: leak workaround restart + backup failing (vps3)"
+  },
+  {
+   "kind": "cheatsheet",
+   "id": "3",
+   "label": "Cheatsheet: Hotel frontend 429 \"too many requests\": per-client limiter degenerates to a global bucket behind nginx"
+  },
+  {
+   "kind": "cheatsheet",
+   "id": "2",
+   "label": "Cheatsheet: Hotel stack: bookings fail with 500 via userCli() consul-watch conn leak (frontend)"
+  },
+  {
+   "kind": "cheatsheet",
+   "id": "1",
+   "label": "Cheatsheet: Hotel stack: frontend consul-resolver conn leak (userCli) and geo OOB panic"
+  }
+ ],
+ "feedback": null,
+ "error": null,
+ "created_at": "2026-12-03T23:55:25+00:00",
+ "started_at": "2026-12-03T23:55:25+00:00",
+ "ended_at": "2026-12-03T23:57:28+00:00",
+ "checks": {
+  "playbooks": [
+   "app-process"
+  ],
+  "no_playbook_reason": "",
+  "plan": [
+   {
+    "step": "Scope symptom: which frontend routes fail/slow, since when (metrics + logs)",
+    "status": "done",
+    "note": "p95 ~29s on /user + /reservation since 23:50, 0.02s on other routes (E36); CheckUser Canceled rising from 23:50 (E34)",
+    "ref": "E36",
+    "checked": true,
+    "source": "promql: histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{service=\"frontend\"}[5m]))) [2026-12-03T23:36:00Z .. 2026-12-03T23:56:00Z]"
+   },
+   {
+    "step": "Check user service state (vps1): running? logs? restart?",
+    "status": "done",
+    "note": "user service on vps2 healthy, no warnings in window (E40); binaries unchanged Dec 2 (E39)",
+    "ref": "E40",
+    "checked": true,
+    "source": "ssh vps2: journalctl -u hotel@user --since '2026-12-03 23:36' --until '2026-12-03 23:56' -p warning -n 15 --no-pager | tail -n 15"
+   },
+   {
+    "step": "Check frontend logs for upstream timeout patterns (consul watch / conn leak per cheatsheet)",
+    "status": "done",
+    "note": "new process PID 31980 first 429 at 23:49:06 (E38); 201 estab conns to :8500 now (E33); 238k 429s logged pre-restart (E35); restart 23:38:59 was the known workaround",
+    "ref": "E38",
+    "checked": true,
+    "source": "ssh vps1: journalctl -u hotel@frontend --since '2026-12-03 23:39' --until '2026-12-03 23:56' --no-pager | grep '429' | head -n 1"
+   },
+   {
+    "step": "Determine root cause (dep down vs conn leak vs recent change) and timing",
+    "status": "done",
+    "note": "confirmed: userCli() server.go:170-180 never assigns s.userClient, leaks conn+watch per request; 23:38:59 restart only reset the counter, leak re-closed by 23:49, alerts re-fired 23:51",
+    "ref": "E31",
+    "checked": true,
+    "source": "code: services/frontend/server.go from line 155"
+   }
+  ]
+ },
+ "alert_count": 4,
+ "alerts": [
+  {
+   "id": 6,
+   "name": "ActionFailuresHigh",
+   "status": "firing",
+   "labels": {
+    "action": "login",
+    "alertname": "ActionFailuresHigh",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "User action login: 100% fail"
+   },
+   "starts_at": "2026-12-03T23:51:28.722Z",
+   "ends_at": null
+  },
+  {
+   "id": 7,
+   "name": "ActionFailuresHigh",
+   "status": "firing",
+   "labels": {
+    "action": "reserve",
+    "alertname": "ActionFailuresHigh",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "User action reserve: 100% fail"
+   },
+   "starts_at": "2026-12-03T23:51:38.722Z",
+   "ends_at": null
+  },
+  {
+   "id": 8,
+   "name": "HighLatency",
+   "status": "firing",
+   "labels": {
+    "alertname": "HighLatency",
+    "route": "/reservation",
+    "service": "frontend",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "frontend /reservation p95 latency is 28.73s"
+   },
+   "starts_at": "2026-12-03T23:51:28.687Z",
+   "ends_at": null
+  },
+  {
+   "id": 9,
+   "name": "HighLatency",
+   "status": "firing",
+   "labels": {
+    "alertname": "HighLatency",
+    "route": "/user",
+    "service": "frontend",
+    "severity": "warning"
+   },
+   "annotations": {
+    "summary": "frontend /user p95 latency is 29s"
+   },
+   "starts_at": "2026-12-03T23:51:28.687Z",
+   "ends_at": null
+  }
+ ],
+ "events": [
+  {
+   "id": 1210,
+   "ts": "2026-12-03T23:55:25+00:00",
+   "type": "info",
+   "content": {
+    "message": "queued"
+   }
+  },
+  {
+   "id": 1211,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n"
+   }
+  },
+  {
+   "id": 1212,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "playbook",
+    "args": {
+     "name": "app-process"
+    }
+   }
+  },
+  {
+   "id": 1213,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_search",
+    "args": {
+     "q": "login reserve 100% fail frontend latency"
+    }
+   }
+  },
+  {
+   "id": 1214,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "list_alerts",
+    "args": {}
+   }
+  },
+  {
+   "id": 1215,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "playbook",
+    "result": "# Playbook: app-process\n(when: the application itself errors (exceptions, 5xx), crashes or restarts, hangs, or is slow)\n\n<objective>\nFind why the application errors, crashes, hangs or is slow, down to the code path (file:line) and what triggers\nit. Stop going deeper once a step explains the symptom with evidence.\n</objective>\n\n<inputs>\nThe trigger (alert or question) with its time window, the app's logs (read_log), request and resource metrics\n(promql), the code copy, and the memory map for what the app calls.\n</inputs>\n\n<steps>\nStep 1 - Scope the symptom\n  Goal: know what users see, where, and since when.\n  Action: which endpoints or features, since when (read_log mode=count on the errors, or request metrics in\n  promql), all requests or some.\n  Done when: you can state \"these requests fail at this rate since HH:MM\".\n\nStep 2 - Is it running\n  Goal: rule the process in or out.\n  Action: its processes, the process manager's status, restarts and their times, out-of-memory kills\n  (`journalctl -k`). If it died: the last lines of its log before each exit, and why.\n  Done when: you know it is up, or when it stopped and what shows why (or \"unknown\").\n\nStep 3 - Errors (suspect a)\n  Goal: the most frequent error shape that started at or just before the symptom.\n  Action: read_log level=error mode=patterns over the window; read full examples (context=2) and follow the stack\n  trace into the code (file:line).\n  Done when: the error is traced to a file:line, or no error matches the symptom start.\n\nStep 4 - What it calls (suspect b)\n  Goal: find out whether the cause is behind the app.\n  Action: if the error comes from a database, cache, queue or outside service, that part is the next suspect;\n  load its playbook.\n  Done when: the called part is cleared, or its playbook is loaded.\n\nStep 5 - Resources (suspect c)\n  Goal: rule resource exhaustion in or out.\n  Action: memory growth (a leak), CPU, file descriptors, threads, the worker pool exhausted.\n  Done when: each resource has a value from this investigation.\n\nStep 6 - Config and environment (suspect d)\n  Goal: rule a bad setting in or out.\n  Action: a setting, an environment variable (by name only) or a file the app reads changed or is missing.\n  Done when: the relevant settings are checked, or none relates to the error.\n\nStep 7 - Something changed just before (suspect e)\n  Action: a deploy, a dependency update or a config change: load after-change.\n  Done when: the changes in the window are connected to the failure or ruled out.\n\nStep 8 - One level deeper\n  Goal: why this code path fails now and not before.\n  Action: input, data, a changed dependency, load.\n  Done when: you can state the trigger of the failure.\n\nStep 9 - Nothing conclusive\n  Action: for an error raised inside a framework or library, find the library and its version, and web_search its\n  issue tracker with the exact error text (a hint, never evidence).\n  Done when: the hint is confirmed here, or marked unverified.\n</steps>\n\n<rules>\n- It is essential that the error you blame started at or before the symptom. A frequent error that started\n  later is a consequence.\n- Read the code at the file:line from the trace before you describe what it does.\n- Several causes possible? List them all instead of picking one.\n</rules>\n\n<examples>\nExample 1 - exception from a code path.\n\"/checkout returns 500 since 11:20.\" read_log patterns: 412 times \"KeyError: 'currency'\" from 11:19, raised at\ncheckout/pricing.py:57, which looks up 'currency'; the app's files are dated 11:15. Process up, memory flat.\nRoot cause: the new lookup assumes a field that old carts lack.\n\nExample 2 - resource leak.\n\"The app restarts every few hours.\" journalctl -k shows out-of-memory kills at 02:11, 05:40, 09:02. promql memory\nof the app grows steadily after each start. No errors in the log before each exit. Report: likely_cause, a memory\nleak; the code location is unknown, so say so.\n\nExample 3 - the cause is behind the app.\n\"Pages time out.\" The app log shows \"connection timed out\" to its data store from 14:30. The app code is fine;\nload that part's playbook.\n</examples>\n\n<report>\nThe error, where it is raised (file:line), what triggers it, since when, how many users or requests are affected,\nand the fix.\n</report>",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1216,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_search",
+    "result": "No notes.\n[ref E17]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1217,
+   "ts": "2026-12-03T23:55:38+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "list_alerts",
+    "result": "This investigation:\n#6 ActionFailuresHigh [firing] since 2026-12-03T23:51:28.722Z (action=login, severity=warning) - summary: User action login: 100% fail\n#7 ActionFailuresHigh [firing] since 2026-12-03T23:51:38.722Z (action=reserve, severity=warning) - summary: User action reserve: 100% fail\n#8 HighLatency [firing] since 2026-12-03T23:51:28.687Z (route=/reservation, service=frontend, severity=warning) - summary: frontend /reservation p95 latency is 28.73s\n#9 HighLatency [firing] since 2026-12-03T23:51:28.687Z (route=/user, service=frontend, severity=warning) - summary: frontend /user p95 latency is 29s\n\nFiring, not in any investigation:\n(none)",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1218,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n"
+   }
+  },
+  {
+   "id": 1219,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "step": "Scope symptom: which frontend routes fail/slow, since when (metrics + logs)",
+       "status": "in_progress"
+      },
+      {
+       "step": "Check user service state (vps1): running? logs? restart?",
+       "status": "pending"
+      },
+      {
+       "step": "Check reservation service (vps2): logs around 23:51",
+       "status": "pending"
+      },
+      {
+       "step": "Check frontend logs for upstream timeout patterns (consul watch / conn leak per cheatsheet)",
+       "status": "pending"
+      },
+      {
+       "step": "Determine root cause (dep down vs conn leak vs recent change) and timing",
+       "status": "pending"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 1220,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "service": "frontend",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1221,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ps -eo pid,user,etime,comm | grep -Ev 'consul|prometheus|systemd|dbus|rsyslog|sshd|bash|sh |grep'",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1222,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[~] Scope symptom: which frontend routes fail/slow, since when (metrics + logs)\n[ ] Check user service state (vps1): running? logs? restart?\n[ ] Check reservation service (vps2): logs around 23:51\n[ ] Check frontend logs for upstream timeout patterns (consul watch / conn leak per cheatsheet)\n[ ] Determine root cause (dep down vs conn leak vs recent change) and timing",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1223,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "No log sources in the memory for frontend. Give source= a file path, journal:<systemd unit> or docker:<container>.\n[ref E18]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1224,
+   "ts": "2026-12-03T23:55:54+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n    PID USER         ELAPSED COMMAND\n      2 root        06:44:19 kthreadd\n      3 root        06:44:19 pool_workqueue_release\n      4 root        06:44:19 kworker/R-rcu_g\n      5 root        06:44:19 kworker/R-rcu_p\n      6 root        06:44:19 kworker/R-slub_\n      7 root        06:44:19 kworker/R-netns\n      9 root        06:44:19 kworker/0:0H-events_highpri\n     12 root        06:44:19 kworker/R-mm_pe\n     13 root        06:44:19 rcu_tasks_kthread\n     14 root        06:44:19 rcu_tasks_rude_kthread\n     15 root        06:44:19 rcu_tasks_trace_kthread\n     16 root        06:44:19 ksoftirqd/0\n     17 root        06:44:19 rcu_preempt\n     18 root        06:44:19 migration/0\n     19 root        06:44:19 idle_inject/0\n     20 root        06:44:19 cpuhp/0\n     21 root        06:44:19 cpuhp/1\n     22 root        06:44:19 idle_inject/1\n     23 root        06:44:19 migration/1\n     24 root        06:44:19 ksoftirqd/1\n     26 root        06:44:19 kworker/1:0H-events_highpri\n     27 root        06:44:19 kdevtmpfs\n     28 root        06:44:19 kworker/R-inet_\n     29 root        06:44:19 kauditd\n     31 root        06:44:19 khungtaskd\n     32 root        06:44:19 oom_reaper\n     34 root        06:44:19 kworker/R-write\n     36 root        06:44:19 kcompactd0\n     37 root        06:44:19 ksmd\n     38 root        06:44:19 khugepaged\n     39 root        06:44:19 kworker/R-kinte\n     40 root        06:44:19 kworker/R-kbloc\n     41 root        06:44:19 kworker/R-blkcg\n     42 root        06:44:19 irq/9-acpi\n     43 root        06:44:19 kworker/R-tpm_d\n     44 root        06:44:19 kworker/R-ata_s\n     45 root        06:44:19 kworker/R-md\n     46 root        06:44:19 kworker/R-md_bi\n     47 root        06:44:19 kworker/R-edac-\n     48 root        06:44:19 kworker/R-devfr\n     49 root        06:44:19 watchdogd\n     50 root        06:44:19 kworker/R-quota\n     51 root        06:44:19 kworker/1:1H-kblockd\n     52 root        06:44:19 kswapd0\n     53 root        06:44:19 ecryptfs-kthread\n     54 root        06:44:19 kworker/R-kthro\n     55 root        06:44:19 kworker/R-acpi_\n     56 root        06:44:19 kworker/R-mld\n     57 root        06:44:19 kworker/0:1H-kblockd\n     58 root        06:44:19 kworker/R-ipv6_\n     65 root        06:44:19 kworker/R-kstrp\n     67 root        06:44:19 kworker/u5:0\n     72 root        06:44:19 kworker/R-crypt\n     82 root        06:44:19 kworker/R-charg\n    122 root        06:44:19 kworker/R-hv_vm\n    123 root        06:44:19 kworker/R-hv_vm\n    124 root        06:44:19 kworker/R-hv_pr\n    125 root        06:44:19 kworker/R-hv_su\n    144 root        06:44:19 scsi_eh_0\n    145 root        06:44:19 scsi_eh_1\n    146 root        06:44:19 kworker/R-scsi_\n    147 root        06:44:19 kworker/R-scsi_\n    206 root        06:44:18 kworker/R-raid5\n    243 root        06:44:18 jbd2/sda1-8\n    244 root        06:44:18 kworker/R-ext4-\n    337 root        06:44:17 kworker/R-nvme-\n    338 root        06:44:17 kworker/R-nvme-\n    340 root        06:44:17 kworker/R-nvme-\n    341 root        06:44:17 kworker/R-nvme-\n    361 root        06:44:17 kworker/R-kmpat\n    362 root        06:44:17 kworker/R-kmpat\n    380 root        06:44:17 multipathd\n    400 root        06:44:17 psimon\n    445 root        06:44:17 hv_balloon\n    494 root        06:44:17 jbd2/sda16-8\n    495 root        06:44:17 kworker/R-ext4-\n    714 root        06:44:14 networkd-dispat\n    716 polkitd     06:44:14 polkitd\n    750 root        06:44:14 udisksd\n    779 root        06:44:13 cron\n    839 _chrony     06:44:13 chronyd\n    843 _chrony     06:44:13 chronyd\n    865 root        06:44:13 nginx\n    867 www-data    06:44:13 nginx\n    868 www-data    06:44:13 nginx\n    883 root        06:44:13 unattended-upgr\n    952 root        06:44:13 ModemManager\n    969 nginx_e+    06:44:13 nginx-prometheu\n   1005 root        06:44:13 agetty\n   1063 root        06:44:13 psimon\n   1089 ubuntu      06:44:12 (sd-pam)\n   4172 root        06:20:28 fwupd\n  10294 root        04:56:59 kworker/R-tls-s\n  17118 hotel       03:11:29 search\n  17363 monitor     03:11:08 (sd-pam)\n  28190 root           53:36 kworker/u4:1-events_unbound\n  29582 root           35:52 kworker/0:3-cgroup_free\n  30006 root           30:19 kworker/1:3-events\n  30434 root           28:47 kworker/u4:2-flush-8:0\n  31925 root           16:55 kworker/0:0-events\n  31980 hotel          16:55 frontend\n  32838 root           10:44 kworker/1:2-cgroup_free\n  32839 root           10:04 kworker/u4:3-flush-8:0\n  32907 root           09:42 kworker/0:2-cgroup_free\n  33390 root           03:30 kworker/0:1-cgroup_free\n  33486 root           01:55 kworker/u4:0-events_power_efficient\n  33642 root           00:25 kworker/1:0\n  33643 root           00:25 kworker/1:1\n  33645 monitor        00:00 ps\n\n[ref E19]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1225,
+   "ts": "2026-12-03T23:55:59+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe frontend on vps1 restarted around 23:38, and notably, I can't find a `user` service process on vps1. I'll check the log location and try to confirm the state of the user service.\n\n\n"
+   }
+  },
+  {
+   "id": 1226,
+   "ts": "2026-12-03T23:55:59+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ls -la /var/log/app/ 2>/dev/null; ls /opt 2>/dev/null; ls /srv 2>/dev/null; ls /home/hotel 2>/dev/null",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1227,
+   "ts": "2026-12-03T23:55:59+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ss -ltnp | grep -E ':(80|443|8080|8081|8082|8083|8084|8085|8086|8087|8088|8089|8090|8091|8092|5000|8443|8500|8501|27017)\\b' | head -n 30",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1228,
+   "ts": "2026-12-03T23:55:59+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 2]\nconsul\nhotel\n\n[ref E21]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1229,
+   "ts": "2026-12-03T23:55:59+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nLISTEN 0      511        127.0.0.1:8080      0.0.0.0:*          \nLISTEN 0      511          0.0.0.0:80        0.0.0.0:*          \nLISTEN 0      4096               *:8082            *:*          \nLISTEN 0      4096               *:5000            *:*          \nLISTEN 0      4096               *:8500            *:*          \n\n[ref E20]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1230,
+   "ts": "2026-12-03T23:56:01+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 1231,
+   "ts": "2026-12-03T23:56:01+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ls -la /opt/hotel/ /opt/consul/ 2>/dev/null",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1232,
+   "ts": "2026-12-03T23:56:01+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ss -ltnp 2>/dev/null | head -n 30",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1233,
+   "ts": "2026-12-03T23:56:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n/opt/consul/:\ntotal 36\ndrwxr-xr-x 6 consul consul 4096 Dec  3 23:11 .\ndrwxr-xr-x 4 root   root   4096 Dec  2 17:25 ..\n-rw-r--r-- 1 consul consul  394 Dec  2 17:25 checkpoint-signature\ndrwx------ 2 consul consul 4096 Dec  3 20:44 checks\n-rw------- 1 consul consul   36 Dec  2 17:25 node-id\ndrwxr-xr-x 4 consul consul 4096 Dec  2 17:25 raft\ndrwxr-xr-x 2 consul consul 4096 Dec  2 17:25 serf\n-rw------- 1 consul consul   29 Dec  3 23:11 server_metadata.json\ndrwx------ 2 consul consul 4096 Dec  3 20:44 services\n\n/opt/hotel/:\ntotal 12\ndrwxr-xr-x 3 root root 4096 Dec  2 17:25 .\ndrwxr-xr-x 4 root root 4096 Dec  2 17:25 ..\nlrwxrwxrwx 1 root root   18 Dec  2 17:25 current -> /opt/hotel/d220b59\ndrwxr-xr-x 3 root root 4096 Dec  2 17:25 d220b59\n\n[ref E22]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1234,
+   "ts": "2026-12-03T23:56:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nState  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess\nLISTEN 0      4096   127.0.0.53%lo:53         0.0.0.0:*          \nLISTEN 0      4096         0.0.0.0:22         0.0.0.0:*          \nLISTEN 0      1024         0.0.0.0:11211      0.0.0.0:*          \nLISTEN 0      1024         0.0.0.0:11213      0.0.0.0:*          \nLISTEN 0      1024         0.0.0.0:11212      0.0.0.0:*          \nLISTEN 0      1024         0.0.0.0:11214      0.0.0.0:*          \nLISTEN 0      4096      127.0.0.54:53         0.0.0.0:*          \nLISTEN 0      4096            [::]:22            [::]:*          \nLISTEN 0      4096               *:9081             *:*          \nLISTEN 0      4096               *:9083             *:*          \nLISTEN 0      4096               *:9085             *:*          \nLISTEN 0      4096               *:9084             *:*          \nLISTEN 0      4096               *:9087             *:*          \nLISTEN 0      4096               *:9086             *:*          \nLISTEN 0      4096               *:8081             *:*          \nLISTEN 0      4096               *:8083             *:*          \nLISTEN 0      4096               *:8085             *:*          \nLISTEN 0      4096               *:8084             *:*          \nLISTEN 0      4096               *:8087             *:*          \nLISTEN 0      4096               *:8086             *:*          \nLISTEN 0      4096               *:8089             *:*          \nLISTEN 0      4096               *:8088             *:*          \nLISTEN 0      4096               *:9089             *:*          \nLISTEN 0      4096               *:9088             *:*          \nLISTEN 0      4096               *:9100             *:*          \nLISTEN 0      4096               *:9150             *:*          \n\n[ref E23]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1235,
+   "ts": "2026-12-03T23:56:07+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 1236,
+   "ts": "2026-12-03T23:56:07+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ls /opt/hotel/current/; ps -eo pid,etime,comm | grep -E 'hotel|user|geo|rate|recomm|profil|reserv|search|frontend'",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1237,
+   "ts": "2026-12-03T23:56:07+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "curl -s http://127.0.0.1:8500/v1/health/service/user | head -c 2000",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1238,
+   "ts": "2026-12-03T23:56:07+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nCOMMIT\nbin\n   6057    03:16:50 geo\n   6058    03:16:50 profile\n   6059    03:16:50 rate\n   6060    03:16:50 recommendation\n   6061    03:16:50 reservation\n   6073    03:16:50 user\n\n[ref E24]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1239,
+   "ts": "2026-12-03T23:56:07+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: 'curl' is never allowed on a server (it can write, delete, run code or reach the network)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 1240,
+   "ts": "2026-12-03T23:56:13+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe `user` service runs on vps2 (PID 6073). Now let me map service ports via consul and find log files.\n\n\n"
+   }
+  },
+  {
+   "id": 1241,
+   "ts": "2026-12-03T23:56:13+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "consul catalog services 2>/dev/null; echo ---; consul catalog services -service-only 2>/dev/null | head -n 20",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1242,
+   "ts": "2026-12-03T23:56:13+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ls /var/log/; ls -la /var/log/hotel 2>/dev/null; ls -la /var/log/app 2>/dev/null",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1243,
+   "ts": "2026-12-03T23:56:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED by Jev: Jev check failed, so the command was not run: HTTPStatusError: Client error '401 Unauthorized' for url 'https://api.typesafe.ai/v1/systemone'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401 (vpsmon's rules do not know consul, so Jev decided; find the fact another way)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 1244,
+   "ts": "2026-12-03T23:56:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 2]\nREADME\nalternatives.log\napport.log\napt\nauth.log\nbtmp\nchrony\ncloud-init-output.log\ncloud-init.log\ndist-upgrade\ndmesg\ndmesg.0\ndmesg.1.gz\ndmesg.2.gz\ndmesg.3.gz\ndmesg.4.gz\ndpkg.log\njournal\nkern.log\nlandscape\nlastlog\nnginx\nprivate\nprometheus\nsyslog\nsysstat\nunattended-upgrades\nwtmp\n\n[ref E25]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1245,
+   "ts": "2026-12-03T23:56:16+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n"
+   }
+  },
+  {
+   "id": 1246,
+   "ts": "2026-12-03T23:56:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u 'hotel*' --since '2026-12-03 23:35' --until '2026-12-03 23:55' -n 60 --no-pager 2>/dev/null | head -n 80",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1247,
+   "ts": "2026-12-03T23:56:16+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response cod\n[... 18 lines (4,868 characters) in the middle cut ...]\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-attractions' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 frontend[31980]: 2026/12/03 23:54:59 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:54:59 vps1 search[17118]: 2026-12-03T23:54:59Z ERR hotel/obs/interceptors.go:57 > request failed code=Internal method=/search.Search/Nearby svc=search\nDec 03 23:54:59 vps1 frontend[31980]: 2026-12-03T23:54:59Z ERR hotel/obs/interceptors.go:104 > request failed route=/hotels status=500 svc=frontend\n\n[output was long: narrow the command to see the cut part]\n[ref E26]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1248,
+   "ts": "2026-12-03T23:56:27+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that the frontend's Consul resolver is hitting 429 rate-limit errors, which matches a known issue from my notes\u2014I'm pulling up those details now to understand what's happening.\n\n\n"
+   }
+  },
+  {
+   "id": 1249,
+   "ts": "2026-12-03T23:56:27+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_search",
+    "args": {
+     "q": "consul 429 rate limit frontend"
+    }
+   }
+  },
+  {
+   "id": 1250,
+   "ts": "2026-12-03T23:56:27+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_search",
+    "args": {
+     "q": "conn leak userCli consul watch"
+    }
+   }
+  },
+  {
+   "id": 1251,
+   "ts": "2026-12-03T23:56:27+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_search",
+    "result": "No notes.\n[ref E27]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1252,
+   "ts": "2026-12-03T23:56:27+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_search",
+    "result": "No notes.\n[ref E28]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1253,
+   "ts": "2026-12-03T23:56:28+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 1254,
+   "ts": "2026-12-03T23:56:28+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_search",
+    "args": {
+     "q": "429"
+    }
+   }
+  },
+  {
+   "id": 1255,
+   "ts": "2026-12-03T23:56:28+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_search",
+    "args": {
+     "q": "connection leak"
+    }
+   }
+  },
+  {
+   "id": 1256,
+   "ts": "2026-12-03T23:56:28+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_search",
+    "result": "#4 Hotel stack health review: leak workaround restart + backup failing (vps3) (services: frontend, geo, reservation, user, consul, mongodb)\nHealth review 2026-12-03 23:50:\n- frontend restart at 23:38:59 (systemctl stop/start) was a TEMPORARY workaround for the userCli leak: CheckUser OK recovered 0.32/s, but Canceled returned by 23:51 (~12 min) as conns re-built to 201. Fix code, don't restart.\n- vps3: hotel-backup.timer (*:20 hourly) has been FAILING every run (21:20/22:20/23:20 seen) with \"backup volume /mnt/backup is not mounted\". fstab entry `nas01.hotel.lan:/export/mongo /mnt/backup nfs4 noauto,_netdev,soft` is noauto and the NAS host isn't in /etc/hosts; /mnt/backup is empty (4.0K) = NO backups ever taken. No alert fires for hotel-backup unit.\n- geo panic and 429 limiter unchanged from notes #1/#3. vps1 has 895MB RAM, no swap, frontend+consul+search ~330MB RSS \u2014 tight.\n- All 40 scrape targets up; memcached no errors; mongods fine; no OOM kills; nginx error.log empty.\n\n#3 Hotel frontend 429 \"too many requests\": per-client limiter degenerates to a global bucket behind nginx (services: frontend)\nSymptom: intermittent HTTP 429 \"too many requests\" on normal browsing.\n\nCause: services/frontend/limit.go keys its token bucket on r.RemoteAddr (TCP source IP) only (limit.go:70-72, 13-15: perClientRate=20/s, perClientBurst=40). nginx (vps1) reverse-proxies to 127.0.0.1:5000 and sets X-Forwarded-For, but the frontend never reads it (grep: only RemoteAddr used). So every real customer shares ONE bucket keyed on the loopback/proxy address -> the whole site is effectively capped at 20 rps / 40 burst. Sustained site traffic ~15-16 rps is fine, but sub-second bursts (e.g. 242 reqs in 1s at 23:39:16, 192 got 429) drain the shared bucket and 429 whichever request is over the line.\n\nConfirm: nginx access log /var/log/nginx/hotel_access.log (format hotel: rt/urt/us) \u2014 429 lines show us=429 (upstream=Go frontend returned it, not nginx), rt=0.000. 429s are ~0.5% of requests = \"sometimes\".\n\nFix: key on the real client via first hop of X-Forwarded-For (fallback RemoteAddr), or move limiting to nginx limit_req (has real IP). Note: nginx error log also has an unrelated /partner/ 127.0.0.1:9300 connection-refused (upstream not running) \u2014 different issue.\n\n#2 Hotel stack: bookings fail with 500 via userCli() consul-watch conn leak (frontend) (services: frontend, user, reservation, consul)\nFollow-up to the 2026-12-03 leak note (this time with end-to-end evidence, post-deploy 2026-12-03 20:39).\n\nSymptom: customers find a hotel in search, can't book it (\"already full\").\n\nReal cause: NOT capacity. `no_rooms` business counter never fired (only `booked`=96); CheckAvailability OK at ~9/s; hotels not actually full. The booking request dies at auth:\n- `userCli()` services/frontend/server.go:171-180: checks `s.userClient != nil` but NEVER assigns it (declared line 40, no write anywhere). Every call site (374,431,488,545,602,668 = /user /review /restaurants /museums /cinema /reservation) dials a fresh gRPC conn + consul blocking-query watch for `srv-user` and never closes it.\n- Result: ~201+ persistent established conns to consul :8500 (ss on vps1). Consul agent returns 429 \"Your IP is issuing too many concurrent connections\" on watch; grpc-consul-resolver logs `[Consul resolver] Couldn't fetch endpoints ... 429` (thousands/min).\n- CheckUser then fails: cumulative Canceled=1665 vs OK=190 (~90%). reservationHandler (server.go:668-680) returns HTTP 500 on that error. /reservation cumulative since deploy: 200=96, 400=307, 500=615.\n- Timeline: userCli OK ~0.37/s at 20:46, 0 from 20:56; /reservation 500s from ~20:56 at ~0.05-0.09/s.\n\nQuick checks next time: `hotel_business_events_total` (booked vs no_rooms), `grpc_client_requests_total{service=\"frontend\",method=\"/user.User/CheckUser\"}` by code, `ss -tn state established '( dport = :8500 )' | wc -l` on vps1, frontend journal for `[Consul resolver] ... 429`.\n\nFix: assign/cache the conn once (like initUserClient at startup) and close on shutdown; don't re-dial per request. Separately, geo OOB panic (app_panics_total{service=geo}) is still firing ~0.1/s - separate known bug, affects search/Nearby path.\n\n#1 Hotel stack: frontend consul-resolver conn leak (userCli) and geo OOB panic (services: frontend, user, geo, search)\nTwo recurring bugs found 2026-12-03:\n1. frontend userCli() (services/frontend/server.go:170-180) dials consul://srv-user on EVERY /user + /reservation request but never assigns s.userClient nor closes the conn -> leaks a gRPC conn + consul watch per request. vps1 ends with ~400 estab conns to consul :8500; consul agent answers 429 \"Your IP is issuing too many concurrent connections\"; frontend journal floods \"[Consul resolver] Couldn't fetch endpoints ... service='srv-user'\"; CheckUser then runs ~29s (client 10s timeout -> nginx 499 rt=10.01; frontend ctx dies at nginx proxy_read_timeout 30s -> /user p95 ~29s, login/reserve fail ~95% via sim timeouts). Fix: cache the client (s.userClient = ...) like all other init* methods.\n2. geo getNearbyPoints (services/geo/server.go:130) reads points[maxSearchResults-1] guarded only by len(points)>0; KNearest(k=5, r=10km) returns 1-4 points for the sim's search window (38.0235\u00b10.24,-122.095\u00b10.157; geo-db seeded 80 pts: 6 SF + 74 sparse line, cmd/geo/db.go) -> panic -> gRPC Internal -> search -> /hotels 500. Fix: use points[len(points)-1] or guard len>=k.\nNotes: sim = mon /opt/hotel-traffic/hotel-traffic.py (10s timeout, journeys every 10s); nginx vps1 proxy_read_timeout 30s; alert rules mon /etc/prometheus/rules/alerts.yml; hotel units = hotel@<name> (vps1: frontend,search; vps2: user,geo,search-downstream 8 svcs; vps3: mongod@<name>). Journald keeps only ~minutes for chatty hotel units.\n[ref E29]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1257,
+   "ts": "2026-12-03T23:56:28+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_search",
+    "result": "No notes.\n[ref E30]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1258,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe cheat sheet (E29) matches exactly the same issue as the previous investigation. This appears to be a **known userCli() connection leak that's recurring after a temporary restart**: the frontend was restarted at 23:38:59 as a workaround, connections accumulated again, and CheckUser failed again around 23:51, matching the alert timing. Let's verify the current state and code.\n\n\n\n"
+   }
+  },
+  {
+   "id": 1259,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ss -tn state established '( dport = :8500 )' | wc -l; echo ---; ss -tn state established '( sport = :5000 )' | wc -l",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1260,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (code) (grpc_client_requests_total{service=\"frontend\",method=\"/user.User/CheckUser\"})"
+    }
+   }
+  },
+  {
+   "id": 1261,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "limit": 40,
+     "offset": 155,
+     "path": "services/frontend/server.go"
+    }
+   }
+  },
+  {
+   "id": 1262,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n201\n---\n5\n\n[ref E33]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1263,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "2 series\n{code=Canceled} = 98 (at 23:56:32)\n{code=OK} = 191 (at 23:56:32)\n[ref E32]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1264,
+   "ts": "2026-12-03T23:56:32+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "   155\t\t\treturn fmt.Errorf(\"dialer error: %v\", err)\n   156\t\t}\n   157\t\ts.profileClient = profile.NewProfileClient(conn)\n   158\t\treturn nil\n   159\t}\n   160\t\n   161\tfunc (s *Server) initRecommendationClient(name string) error {\n   162\t\tconn, err := s.getGprcConn(name)\n   163\t\tif err != nil {\n   164\t\t\treturn fmt.Errorf(\"dialer error: %v\", err)\n   165\t\t}\n   166\t\ts.recommendationClient = recommendation.NewRecommendationClient(conn)\n   167\t\treturn nil\n   168\t}\n   169\t\n   170\t// userCli returns the user service client, dialing it on first use.\n   171\tfunc (s *Server) userCli() (user.UserClient, error) {\n   172\t\tif s.userClient != nil {\n   173\t\t\treturn s.userClient, nil\n   174\t\t}\n   175\t\tconn, err := s.getGprcConn(\"srv-user\")\n   176\t\tif err != nil {\n   177\t\t\treturn nil, fmt.Errorf(\"dialer error: %v\", err)\n   178\t\t}\n   179\t\treturn user.NewUserClient(conn), nil\n   180\t}\n   181\t\n   182\tfunc (s *Server) initReservation(name string) error {\n   183\t\tconn, err := s.getGprcConn(name)\n   184\t\tif err != nil {\n   185\t\t\treturn fmt.Errorf(\"dialer error: %v\", err)\n   186\t\t}\n   187\t\ts.reservationClient = reservation.NewReservationClient(conn)\n   188\t\treturn nil\n   189\t}\n   190\t\n   191\tfunc (s *Server) getGprcConn(name string) (*grpc.ClientConn, error) {\n   192\t\tlog.Info().Msg(\"get Grpc conn is :\")\n   193\t\tlog.Info().Msg(s.KnativeDns)\n   194\t\tlog.Info().Msg(fmt.Sprintf(\"%s.%s\", name, s.KnativeDns))\n[lines 155-194 of 763]\n[ref E31]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1265,
+   "ts": "2026-12-03T23:56:40+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nCode confirmed (server.go:170-180): `userCli()` returns a new client on every call and never assigns to `s.userClient` \u2014 unlike `initProfileClient`/`initReservation`, which cache the connection. Currently, 201 established connections to consul:8500 have re-accumulated since the restart. Next, I'll pin down the exact timing: when the restart occurred, when the 429s began, and when the CheckUser cancellations started.\n\n\n"
+   }
+  },
+  {
+   "id": 1266,
+   "ts": "2026-12-03T23:56:40+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend --since '2026-12-03 23:30' --until '2026-12-03 23:56' --no-pager | grep '429' | head -n 2; echo ---; journalctl -u hotel@frontend --since '2026-12-03 23:30' --until '2026-12-03 23:56' --no-pager | grep -c '429'",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1267,
+   "ts": "2026-12-03T23:56:40+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum by (code) (grpc_client_requests_total{service=\"frontend\",method=\"/user.User/CheckUser\"})",
+     "start": "2026-12-03T23:36:00Z",
+     "end": "2026-12-03T23:56:00Z",
+     "step": "60s"
+    }
+   }
+  },
+  {
+   "id": 1268,
+   "ts": "2026-12-03T23:56:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 23:30:17 vps1 frontend[15576]: 2026/12/03 23:30:17 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:30:17 vps1 frontend[15576]: 2026/12/03 23:30:17 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n---\n238789\n\n[ref E35]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1269,
+   "ts": "2026-12-03T23:56:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "2 series\n{code=Canceled}: 23:36:00=1847 23:37:00=1858 23:38:00=1869 23:39:00=1877 23:40:00=1 23:41:00=1 23:42:00=1 23:43:00=1 23:44:00=1 23:45:00=1 23:46:00=1 23:47:00=1 23:48:00=1 23:49:00=1 23:50:00=20 23:51:00=27 23:52:00=41 23:53:00=56 23:54:00=74 23:55:00=85 23:56:00=92\n{code=OK}: 23:36:00=191 23:37:00=191 23:38:00=191 23:39:00=191 23:40:00=15 23:41:00=34 23:42:00=51 23:43:00=72 23:44:00=92 23:45:00=111 23:46:00=130 23:47:00=151 23:48:00=172 23:49:00=188 23:50:00=191 23:51:00=191 23:52:00=191 23:53:00=191 23:54:00=191 23:55:00=191 23:56:00=191\n[ref E34]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1270,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe timeline is coming together: the old process (PID 15576) was already in a leak state before the restart (with 238k 429 errors recorded and 1,877 canceled), the restart at 23:38:59 reset the counter, everything was fine from 23:40\u201323:49, and then after 23:50 the cancellations started increasing while OKs saturated at 191 (meaning from that point on, zero successes \u2192 100% failure rate). I'll identify the first 429 error of the new process and check the latency/business event metrics.\n\n\n\n"
+   }
+  },
+  {
+   "id": 1271,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend --since '2026-12-03 23:39' --until '2026-12-03 23:56' --no-pager | grep '429' | head -n 1",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1272,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "end": "2026-12-03T23:56:00Z",
+     "query": "histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{service=\"frontend\"}[5m])))",
+     "start": "2026-12-03T23:36:00Z",
+     "step": "120s"
+    }
+   }
+  },
+  {
+   "id": 1273,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "prometheus_query",
+    "args": {
+     "kind": "metric_names",
+     "match": "hotel_business*"
+    }
+   }
+  },
+  {
+   "id": 1274,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 23:49:06 vps1 frontend[31980]: 2026/12/03 23:49:06 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n\n[ref E38]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1275,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "5 series\n{route=/}: 23:36:00=0.0009759 23:38:00=0.00095 23:40:00=0.0009588 23:42:00=0.0009674 23:44:00=0.0009688 23:46:00=0.00095 23:48:00=0.00095 23:50:00=0.00095 23:52:00=0.00095 23:54:00=0.00095 23:56:00=0.00095\n{route=/hotels}: 23:36:00=0.01927 23:38:00=0.01864 23:40:00=0.02071 23:42:00=0.02125 23:44:00=0.02168 23:46:00=0.0206 23:48:00=0.02067 23:50:00=0.01994 23:52:00=0.01957 23:54:00=0.01909 23:56:00=0.01964\n{route=/recommendations}: 23:36:00=0.004972 23:38:00=0.004901 23:40:00=0.005208 23:42:00=0.004921 23:44:00=0.00489 23:46:00=0.00483 23:48:00=0.004815 23:50:00=0.004784 23:52:00=0.004731 23:54:00=0.004696 23:56:00=0.004733\n{route=/reservation}: 23:36:00=28 23:38:00=28.67 23:40:00=28 23:42:00=24.88 23:44:00=0.02337 23:46:00=0.02232 23:48:00=0.02244 23:50:00=23.33 23:52:00=27.53 23:54:00=28.88 23:56:00=28.67\n{route=/user}: 23:36:00=29 23:38:00=29 23:40:00=28.64 23:42:00=26.67 23:44:00=0.02173 23:46:00=0.009313 23:48:00=0.009077 23:50:00=25.6 23:52:00=28.3 23:54:00=29 23:56:00=29\n[ref E36]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1276,
+   "ts": "2026-12-03T23:56:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "prometheus_query",
+    "result": "0 metric names\n\n[ref E37]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1277,
+   "ts": "2026-12-03T23:57:00+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe timeline has been fully established. The p95 values on /user and /reservation match the leak cycle exactly (28\u201329 seconds \u2192 0.02 seconds after restart \u2192 back to 28\u201329 seconds), while the other routes are unaffected. Now let's rule out the possibility that the user service (vps2) is the problem, and confirm that no new changes have been made.\n\n\n"
+   }
+  },
+  {
+   "id": 1278,
+   "ts": "2026-12-03T23:57:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@user --since '2026-12-03 23:36' --until '2026-12-03 23:56' --no-pager -p warning -n 20 2>/dev/null | tail -n 20; echo \"EXIT:$?\"",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1279,
+   "ts": "2026-12-03T23:57:00+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ls -la /opt/hotel/; stat -c '%y %n' /opt/hotel/d220b59/bin/* 2>/dev/null | head; echo ---; ls -la /opt/hotel/current/bin/ 2>/dev/null | head -n 15",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1280,
+   "ts": "2026-12-03T23:57:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: variable expansion in 'EXIT:$?'",
+    "is_error": true
+   }
+  },
+  {
+   "id": 1281,
+   "ts": "2026-12-03T23:57:00+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\ntotal 12\ndrwxr-xr-x 3 root root 4096 Dec  2 17:25 .\ndrwxr-xr-x 3 root root 4096 Dec  2 17:44 ..\nlrwxrwxrwx 1 root root   18 Dec  2 17:25 current -> /opt/hotel/d220b59\ndrwxr-xr-x 3 root root 4096 Dec  2 17:25 d220b59\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/attractions\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/frontend\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/geo\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/profile\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/rate\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/recommendation\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/report\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/reservation\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/review\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/d220b59/bin/search\n---\ntotal 183376\ndrwxr-xr-x 2 root root     4096 Dec  2 17:25 .\ndrwxr-xr-x 3 root root     4096 Dec  2 17:25 ..\n-rwxr-xr-x 1 root root 17568004 Dec  2 17:25 attractions\n-rwxr-xr-x 1 root root 16482564 Dec  2 17:25 frontend\n-rwxr-xr-x 1 root root 17543428 Dec  2 17:25 geo\n-rwxr-xr-x 1 root root 17555716 Dec  2 17:25 profile\n-rwxr-xr-x 1 root root 17555716 Dec  2 17:25 rate\n-rwxr-xr-x 1 root root 17498372 Dec  2 17:25 recommendation\n-rwxr-xr-x 1 root root 14754052 Dec  2 17:25 report\n-rwxr-xr-x 1 root root 17568004 Dec  2 17:25 reservation\n-rwxr-xr-x 1 root root 17547524 Dec  2 17:25 review\n-rwxr-xr-x 1 root root 16171268 Dec  2 17:25 search\n-rwxr-xr-x 1 root root 17481988 Dec  2 17:25 user\n\n[ref E39]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1282,
+   "ts": "2026-12-03T23:57:06+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nBinaries unchanged (Dec 2 17:25). Let me confirm the user service on vps2 is healthy (the earlier command was refused for `$?`).\n\n\n"
+   }
+  },
+  {
+   "id": 1283,
+   "ts": "2026-12-03T23:57:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@user --since '2026-12-03 23:36' --until '2026-12-03 23:56' -p warning -n 15 --no-pager | tail -n 15",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1284,
+   "ts": "2026-12-03T23:57:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend --since '2026-12-03 23:38:30' --until '2026-12-03 23:39:30' --no-pager | head -n 25",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1285,
+   "ts": "2026-12-03T23:57:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n-- No entries --\n\n[ref E40]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1286,
+   "ts": "2026-12-03T23:57:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nDec 03 23:38:47 vps1 systemd-journald[317]: Suppressed 46363 messages from hotel@frontend.service\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\nDec 03 23:38:47 vps1 frontend[15576]: 2026/12/03 23:38:47 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n\n[ref E41]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1287,
+   "ts": "2026-12-03T23:57:18+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nAll evidence is in. Let me finalize the plan and record the recurrence for future investigations.\n\n\n"
+   }
+  },
+  {
+   "id": 1288,
+   "ts": "2026-12-03T23:57:18+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "note": "p95 ~29s on /user + /reservation since 23:50, 0.02s on other routes (E36); CheckUser Canceled rising from 23:50 (E34)",
+       "ref": "E36",
+       "status": "done",
+       "step": "Scope symptom: which frontend routes fail/slow, since when (metrics + logs)"
+      },
+      {
+       "note": "user service on vps2 healthy, no warnings in window (E40); binaries unchanged Dec 2 (E39)",
+       "ref": "E40",
+       "status": "done",
+       "step": "Check user service state (vps1): running? logs? restart?"
+      },
+      {
+       "note": "not implicated; failure is in frontend's consul watch before the RPC even dials user",
+       "ref": "E40",
+       "status": "skipped",
+       "step": "Check reservation service (vps2): logs around 23:51"
+      },
+      {
+       "note": "new process PID 31980 first 429 at 23:49:06 (E38); 201 estab conns to :8500 now (E33); 238k 429s logged pre-restart (E35); restart 23:38:59 was the known workaround",
+       "ref": "E38",
+       "status": "done",
+       "step": "Check frontend logs for upstream timeout patterns (consul watch / conn leak per cheatsheet)"
+      },
+      {
+       "note": "confirmed: userCli() server.go:170-180 never assigns s.userClient, leaks conn+watch per request; 23:38:59 restart only reset the counter, leak re-closed by 23:49, alerts re-fired 23:51",
+       "ref": "E31",
+       "status": "done",
+       "step": "Determine root cause (dep down vs conn leak vs recent change) and timing"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 1289,
+   "ts": "2026-12-03T23:57:18+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_write",
+    "args": {
+     "body": "The 23:38:59 frontend restart (workaround from note #4) did NOT hold. Recurrence timeline:\n- old PID 15576 logged 429s up to stop at 23:38:47 (238789 lines in one journal window; CheckUser Canceled=1877, OK=191)\n- new PID 31980 up 23:38:59; clean 23:40-23:49 (CheckUser OK climbs 15\u2192191)\n- first 429 from new PID: 23:49:06; CheckUser Canceled rising 20\u219292 by 23:56 while OK flat at 191 (all CheckUser now fail)\n- 201 established conns to consul :8500 again by 23:55; p95 /user ~29s, /reservation ~28.7s; login+reserve 100% fail (alerts #6-#9 re-fired 23:51)\nSame bug: userCli() services/frontend/server.go:170-180 never assigns s.userClient / never closes conn. ~12 min to re-accumulate. Fix the code; restart only buys ~12 min.",
+     "services": [
+      "frontend",
+      "user",
+      "consul",
+      "reservation"
+     ],
+     "title": "Hotel stack: userCli leak RECURRED after 23:38 restart workaround (2026-12-03)"
+    }
+   }
+  },
+  {
+   "id": 1290,
+   "ts": "2026-12-03T23:57:18+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Scope symptom: which frontend routes fail/slow, since when (metrics + logs) (E36) - p95 ~29s on /user + /reservation since 23:50, 0.02s on other routes (E36); CheckUser Canceled rising from 23:50 (E34)\n[x] Check user service state (vps1): running? logs? restart? (E40) - user service on vps2 healthy, no warnings in window (E40); binaries unchanged Dec 2 (E39)\n[-] Check reservation service (vps2): logs around 23:51 (E40) - not implicated; failure is in frontend's consul watch before the RPC even dials user\n[x] Check frontend logs for upstream timeout patterns (consul watch / conn leak per cheatsheet) (E38) - new process PID 31980 first 429 at 23:49:06 (E38); 201 estab conns to :8500 now (E33); 238k 429s logged pre-restart (E35); restart 23:38:59 was the known workaround\n[x] Determine root cause (dep down vs conn leak vs recent change) and timing (E31) - confirmed: userCli() server.go:170-180 never assigns s.userClient, leaks conn+watch per request; 23:38:59 restart only reset the counter, leak re-closed by 23:49, alerts re-fired 23:51",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1291,
+   "ts": "2026-12-03T23:57:18+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_write",
+    "result": "saved note #5",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1292,
+   "ts": "2026-12-03T23:57:28+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n"
+   }
+  },
+  {
+   "id": 1293,
+   "ts": "2026-12-03T23:57:28+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "submit_report",
+    "args": {
+     "confidence": 0.95,
+     "evidence": [
+      {
+       "detail": "services/frontend/server.go:170-180: userCli() checks 'if s.userClient != nil' but never assigns s.userClient and never closes the conn; unlike initProfileClient/initReservation which cache. Every /user and /reservation request therefore dials a fresh gRPC conn + consul blocking-query watch for srv-user.",
+       "kind": "code",
+       "quote": "func (s *Server) userCli() (user.UserClient, error) { if s.userClient != nil { return s.userClient, nil }",
+       "ref": "E31",
+       "supports": "Root cause: per-request leak of gRPC connections and consul watches is in the code"
+      },
+      {
+       "detail": "vps1 'ss -tn state established ( dport = :8500 )' | wc -l = 201 established connections from frontend to consul \u2014 the leak re-accumulated after the 23:38:59 restart",
+       "kind": "command",
+       "quote": "201",
+       "ref": "E33",
+       "supports": "Current state of the leak matches the ~200-conn threshold that makes consul 429 the resolver"
+      },
+      {
+       "detail": "frontend journal: new PID 31980 first 429 'Your IP is issuing too many concurrent connections' at 23:49:06; old PID 15576 logged 238789 such 429 lines in 23:30-23:56 window and was stopped at 23:38:47 (the manual restart workaround)",
+       "kind": "log",
+       "quote": "Dec 03 23:49:06 vps1 frontend[31980]: ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user'... 429",
+       "ref": "E38",
+       "supports": "Leak re-closed in ~12 min after the workaround restart, matching alert onset ~23:50"
+      },
+      {
+       "detail": "grpc_client_requests_total{service=\"frontend\",method=\"/user.User/CheckUser\"}: after reset at 23:39, OK climbed 15\u2192191 by 23:49, then Canceled rose 20\u219292 by 23:56 while OK stayed flat at 191 \u2014 every CheckUser since ~23:50 is Canceled (100% fail)",
+       "kind": "metric",
+       "quote": "{code=Canceled}: 23:50:00=20 23:51:00=27 ... 23:56:00=92 ; {code=OK}: flat 191 from 23:50",
+       "ref": "E34",
+       "supports": "login/reserve fail 100% because CheckUser auth is 100% Canceled; also explains alerts #6/#7"
+      },
+      {
+       "detail": "p95 latency: /user 29s and /reservation 28-29s before restart, 0.009-0.02s during 23:44-23:49 (post-restart), back to 25.6-29s from 23:50 onward; all other routes (/ , /hotels, /recommendations) flat at <20ms",
+       "kind": "metric",
+       "quote": "{route=/user}: 23:48:00=0.009077 23:50:00=25.6 23:54:00=29",
+       "ref": "E36",
+       "supports": "Matches alert #8/#9 exactly; only the auth-dependent routes degrade \u2014 consistent with resolver 429 stalling CheckUser, not a global problem"
+      },
+      {
+       "detail": "frontend process 31980 started ~23:38:59 (uptime 16:26 at 23:55:25); hotel@user on vps2: no warning/error entries 23:36-23:56; all vps2 hotel binaries dated 2026-12-02 17:25 (no recent change)",
+       "kind": "command",
+       "quote": "31980 hotel 16:26 frontend",
+       "ref": "E39",
+       "supports": "Rules out user-service outage and new deploy; only state change in window is the 23:38:59 frontend restart (workaround)"
+      }
+     ],
+     "recommendation": "Fix services/frontend/server.go:170-180: assign and cache the client once, as the other init* methods do \u2014 e.g. initUserClient(name string) error { conn, err := s.getGprcConn(name); ...; s.userClient = user.NewUserClient(conn); return nil }, called once at startup like initReservation (server.go:182-189), and keep userCli() as the cached accessor; close the conn on server shutdown. Do not rely on restarting hotel@frontend \u2014 the 23:38:59 restart only bought ~12 minutes (conns re-built to 201 by 23:49, CheckUser 100% Canceled by 23:50-23:51, alerts re-fired). After deploying the fix, verify 'ss -tn state established ( dport = :8500 )' on vps1 stays at a single-digit steady state and CheckUser Canceled stops growing.",
+     "services": [
+      "frontend",
+      "user",
+      "consul",
+      "reservation"
+     ],
+     "summary": "All four alerts (login 100% fail, reserve 100% fail, /user p95 29s, /reservation p95 28.7s) are one recurrence of a known frontend bug: userCli() (services/frontend/server.go:170-180) dials a fresh gRPC connection and consul blocking-query watch for srv-user on every /user and /reservation request and never assigns s.userClient, so the connection is never reused or closed. A manual restart of hotel@frontend at 23:38:59 (the known temporary workaround) reset the counter \u2014 CheckUser was 100% OK for ~10 minutes \u2014 but the leak re-accumulated to 201 established connections to consul:8500, the consul agent began 429ing the resolver (first 429 from the new process at 23:49:06), CheckUser became 100% Canceled from ~23:50, and the alerts re-fired at 23:51. The user service on vps2 is healthy (no errors in window) and no code changed (binaries dated Dec 2); the 429s are self-inflicted by the frontend's own connection pileup. Impact: logins and reservations (and every auth-checked route) fail or hang ~29s until the nginx 30s read timeout, while non-auth routes (/ , /hotels, /recommendations) stay sub-20ms.",
+     "title": "Recurring frontend userCli() consul connection leak: login/reserve 100% fail, /user & /reservation ~29s",
+     "verdict": "root_cause"
+    }
+   }
+  },
+  {
+   "id": 1294,
+   "ts": "2026-12-03T23:57:28+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "submit_report",
+    "result": "report saved; the investigation is finished.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1295,
+   "ts": "2026-12-03T23:57:28+00:00",
+   "type": "info",
+   "content": {
+    "message": "report submitted: root_cause"
+   }
+  }
+ ]
+}

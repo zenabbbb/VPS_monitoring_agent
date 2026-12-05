@@ -1,0 +1,755 @@
+{
+ "markdown": "# Service hotel recommendation (Level 2)\n\ngRPC service returning hotel ids best by distance/rate/price from an in-memory snapshot of recommendation-db.\n\n- code_folder: cmd/recommendation; config: /etc/hotel/config.json (RecommendPort=8085, RecommendMongoAddress -> vps3:27020), /etc/hotel/recommendation.env (HOTEL_CONFIG, LOG_LEVEL, GC, METRICS_PORT=9085, TLS?, JAEGER_SAMPLE_RATIO? — env file root-only, values unverified); deploy_path: /opt/hotel/curre…\n\n## Entry points\n### backend_route\n- **Recommendation/GetRecommendations** `hotel-recommendation:route:Recommendation/GetRecommendations` [services/recommendation/server.go:91]: gRPC route: returns hotel ids scoring best on distance (dis), rate, or price from an in-memory snapshot.\n  - handler: (*Server).GetRecommendations; in_memory_only: hotels map loaded once at startup; no per-request DB access; method: gRPC; note: default branch logs warn 'Wrong require parameter' and returns empty HotelIds (no error); path: Recommendation/GetRecommendations; require_values: [\"dis (closest: -…\n  - passes through: recommendation.Server, obs.ServerInterceptor + otgrpc tracing\n- **gRPC health (grpc.health.v1)** `hotel-recommendation:route:health` [obs/lifecycle.go:20]: gRPC health endpoint (registered by obs.ServeGRPC) used by consul's 5s check.\n  - handler: grpc health service registered by obs.ServeGRPC (obs/lifecycle.go:20-22), status set SERVING at startup, Shutdown() on SIGTERM/SIGINT; note: used by consul's 5s gRPC check registered at registry.Client.Register (registry/registry.go:91); path: grpc.health.v1.Health/Check\n\n## Components\n### client\n- **registry.Client** `hotel-recommendation:comp:registry-client` [registry/registry.go:26]: Consul client: registers/deregisters the service with a gRPC health check.\n  - class: registry.Client; note: env DSB_GRPC_NETWORK selects NIC when multiple IPs; Register adds gRPC health check interval 5s / timeout 2s / DeregisterCriticalServiceAfter 30m; purpose: register name srv-recommendation with uuid + ip + port at startup; Deregister(uuid) on shutdown (also called by ob…\n  - uses: consul agent (vps1:8500) (call)\n\n### middleware\n- **obs.ServerInterceptor + otgrpc tracing** `hotel-recommendation:comp:obs-interceptor` [obs/interceptors.go:40]: Shared middleware on every gRPC route: metrics, panic recovery, failure logging, tracing.\n  - covers: all gRPC routes (applied in Server.Run via obs.ServerOptions + otgrpc.OpenTracingServerInterceptor(s.Tracer), server.go:60); does: recovers panics (panics metric + log.Error 'recovered from panic'), increments grpc_server_requests with code label, observes grpc_server_duration, log.Error 're…\n\n### module\n- **initializeDatabase (cmd/recommendation)** `hotel-recommendation:comp:db-init` [cmd/recommendation/db.go:21]: Startup module: builds 80 test hotels, connects to MongoDB, seeds when empty.\n  - class: initializeDatabase (package main); note: builds 80 hardcoded test Hotel docs (6 explicit + 74 generated), connects to mongodb://<RecommendMongoAddress>, SeedsOnce on recommendation-db.recommendation with hotelId index; returns client + close func; log.Panic on connect error, log.Fatal on seed…\n  - uses: mongod@recommendation (vps3:27020) (call), recommendation-db.recommendation (write)\n- **loadRecommendations** `hotel-recommendation:comp:load-recommendations` [services/recommendation/server.go:114]: Startup loader: reads the whole recommendation collection into the in-memory map (error paths under-logged).\n  - class: loadRecommendations; functions: [\"Find(bson.D{}) once at startup (server.go:116) read\", \"SeedOnce write in cmd/recommendation/db.go:77 when empty\"]; note: bug in current code: Msgf format string 'Failed get hotels data: ' has no %s verb so the error text is dropped (server.go:118 and :124); t…\n  - uses: recommendation-db.recommendation (read)\n\n### service_class\n- **recommendation.Server** `hotel-recommendation:comp:Server` [services/recommendation/server.go:28]: Main gRPC server: loads hotels into memory, serves recommendations, registers in consul.\n  - class: recommendation.Server; fields: hotels map[string]Hotel, uuid, Tracer, Port, IpAddr, MongoClient, Registry; note: Run() starts gRPC server on :Port (config RecommendPort), keepalive 120s, optional TLS via tls.GetServerOpt, registers srv-recommendation in consul, deregisters on shutdown; hotels…\n  - uses: jaeger agent (mon:6831/udp) (call), recommendation-db.recommendation (read)\n\n## Resources\n### external_api\n- **consul agent (vps1:8500)** `hotel-recommendation:api:consul` [registry/registry.go:77]: Consul register/deregister of srv-recommendation with a 5s gRPC health check.\n  - answers: calls; host: vps1:8500; protocol: HTTP consul API; target_service: consul; what: ServiceRegister('srv-recommendation', gRPC check 5s/2s, DeregisterCriticalServiceAfter 30m) at startup; ServiceDeregister(uuid) on SIGTERM/SIGINT (obs.ServeGRPC) and in Server.Shutdown\n- **jaeger agent (mon:6831/udp)** `hotel-recommendation:api:jaeger` [tracing/tracer.go:28]: Jaeger span reporting for gRPC requests, 1% probabilistic sampling by default.\n  - answers: calls; host: mon:6831/udp; protocol: UDP (thrift) to jaeger agent; sampler: probabilistic, default 0.01 (JAEGER_SAMPLE_RATIO env can raise it, capped at 1); spans: server span per gRPC call via otgrpc.OpenTracingServerInterceptor(s.Tracer) in services/recommendation/server.go:60; LogSpans f…\n- **mongod@recommendation (vps3:27020)** `hotel-recommendation:api:mongo` [cmd/recommendation/main.go:37]: MongoDB (db recommendation-db) read once at startup into the in-memory hotels map; seeded with 80 test docs when empty.\n  - answers: calls; host: vps3:27020; protocol: mongo wire protocol; target_service: mongodb (x8) / mongod@recommendation; when: startup only: SeedOnce (EstimatedDocumentCount + InsertMany if empty, index on hotelId) in cmd/recommendation/db.go:77, and Find(bson.D{}) in services/recommendation/server.go…\n\n### log_source\n- **journal (journalctl -u hotel@recommendation)** `hotel-recommendation:log:journal` [obs/metrics.go:88]: Application log: zerolog console to stdout, captured by journald (systemd unit hotel@recommendation).\n  - format: zerolog console writer: timestamp RFC3339, no color, Caller, field svc=recommendation; every log line counted in app_log_messages_total; note: stderr also goes to journal; stdout/stderr are both captured by systemd journal (no StandardOutput= override in the unit); records: startup sequence …\n\n### setting\n- **HOTEL_CONFIG** `hotel-recommendation:setting:config-path` [obs/lifecycle.go:65]: Env: path of the service config file.\n  - name: HOTEL_CONFIG; note: from systemd unit hotel@.service Environment=HOTEL_CONFIG=/etc/hotel/config.json; what: path of the config JSON; obs.ConfigPath() falls back to config.json in the working directory (/opt/hotel/current per unit)\n- **LOG_LEVEL / GC** `hotel-recommendation:setting:tune-env` [tune/setting.go:96]: Tune env vars (log level, GC percent) from /etc/hotel/recommendation.env.\n  - name: LOG_LEVEL / GC; note: read by tune.Init() in main.go:20; defaults: log level info (empty value maps to ERROR level per switch), GC percent 100; live value in /etc/hotel/recommendation.env is unreadable (root-only env file, access refused); what: tune env: global zerolog level + runtime.GCPerce…\n- **METRICS_PORT / TLS / JAEGER_SAMPLE_RATIO** `hotel-recommendation:setting:metrics-tls-jaeger` [obs/metrics.go:92]: Env: metrics port (9085), optional gRPC TLS, jaeger sample ratio.\n  - name: METRICS_PORT / TLS / JAEGER_SAMPLE_RATIO; note: METRICS_PORT: live 9085 verified via ss on vps2; no listener when unset (obs.Init:92). TLS: optional; when set to true/1 it loads x509/server_cert.pem + x509/server_key.pem from CWD and serves gRPC over TLS (unverified whether set in the live env…\n- **config.json Recommend* keys** `hotel-recommendation:setting:recommend-keys` [cmd/recommendation/main.go:37]: Config keys: RecommendPort, RecommendIP, RecommendMongoAddress.\n  - name: RecommendPort / RecommendIP / RecommendMongoAddress; note: values live in /etc/hotel/config.json (root-only 0640; repo config.json is the docker-compose default: RecommendPort=8085, RecommendMongoAddress=mongodb-recommendation:27017 — the production values are unverified beyond the live ports)…\n\n### table\n- **recommendation-db.recommendation** `hotel-recommendation:table:recommendation` [cmd/recommendation/db.go:76]: Only collection: 80 test hotels (hotelId/lat/lon/rate/price), seeded at startup, read once into memory.\n  - columns: [\"hotelId\", \"lat\", \"lon\", \"rate\", \"price\"]; functions: [\"SeedOnce (write) inserts 80 test hotels when empty in cmd/recommendation/db.go:77\", \"loadRecommendations (read) in services/recommendation/server.go:114 — Find(bson.D{}) at startup into in-memory map keyed by hotelId\", \"GetRecommendat…\n\n## Dependencies\n### library\n- **github.com/hailocab/go-geoindex** `hotel-recommendation:dep:geoindex` [go.mod:9]: Geo distance computation for 'dis' recommendation mode.\n  - answers: depends; declared_version: v0.0.0-20160127134810; role: geoindex.Distance for the dis (distance) scoring in GetRecommendations, server.go:100\n- **github.com/hashicorp/consul/api** `hotel-recommendation:dep:consul-api` [go.mod:10]: Consul API client for service registration.\n  - answers: depends; declared_version: v1.26.1 (consul API; consul core replaced to v1.15.7 in go.mod); role: HTTP agent API for register/deregister via registry.Client\n- **github.com/prometheus/client_golang** `hotel-recommendation:dep:prometheus-client` [go.mod:14]: Prometheus client (metrics + /metrics endpoint).\n  - answers: depends; declared_version: v1.17.0; role: promauto metrics + /metrics HTTP listener on METRICS_PORT (9085 live)\n- **github.com/rs/zerolog** `hotel-recommendation:dep:zerolog` [go.mod:15]: Logging library (stdout, console format).\n  - answers: depends; declared_version: v1.31.0; role: structured logging to stdout (zerolog.ConsoleWriter in obs.Init), global level from LOG_LEVEL\n- **github.com/uber/jaeger-client-go** `hotel-recommendation:dep:jaeger-client` [go.mod:16]: Jaeger client (tracer + UDP reporter).\n  - answers: depends; declared_version: v2.30.0+incompatible; role: jaeger client: probabilistic sampler + UDP reporter (mon:6831)\n- **go.mongodb.org/mongo-driver** `hotel-recommendation:dep:mongo-driver` [go.mod:17]: MongoDB driver (startup read + seed only).\n  - answers: depends; declared_version: v1.12.2; role: mongo client: connect, SeedOnce insert, Find at startup; command latency monitor in obs.ClientOptions\n- **google.golang.org/grpc** `hotel-recommendation:dep:grpc` [go.mod:19]: gRPC framework (server, health, keepalive).\n  - answers: depends; declared_version: v1.56.3; role: gRPC server + health service (grpc.health.v1), keepalive params\n- **grpc-ecosystem/grpc-opentracing** `hotel-recommendation:dep:grpc-opentracing` [go.mod:8]: OpenTracing gRPC interceptor (jaeger spans).\n  - answers: depends; declared_version: v0.0.0-20180507213350; role: otgrpc.OpenTracingServerInterceptor: server span per gRPC call\n",
+ "nodes": [
+  {
+   "id": "hotel-recommendation:comp:registry-client",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client",
+   "summary": "Consul client: registers/deregisters the service with a gRPC health check.",
+   "details": {
+    "class": "registry.Client",
+    "note": "env DSB_GRPC_NETWORK selects NIC when multiple IPs; Register adds gRPC health check interval 5s / timeout 2s / DeregisterCriticalServiceAfter 30m",
+    "purpose": "register name srv-recommendation with uuid + ip + port at startup; Deregister(uuid) on shutdown (also called by obs.ServeGRPC on stop)",
+    "registered_name": "srv-recommendation"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 26,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:44:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:comp:obs-interceptor",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs.ServerInterceptor + otgrpc tracing",
+   "summary": "Shared middleware on every gRPC route: metrics, panic recovery, failure logging, tracing.",
+   "details": {
+    "covers": "all gRPC routes (applied in Server.Run via obs.ServerOptions + otgrpc.OpenTracingServerInterceptor(s.Tracer), server.go:60)",
+    "does": "recovers panics (panics metric + log.Error 'recovered from panic'), increments grpc_server_requests with code label, observes grpc_server_duration, log.Error 'request failed' with method+code when err != nil"
+   },
+   "source_file": "obs/interceptors.go",
+   "source_line": 40,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:44:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:comp:db-init",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "component",
+   "kind": "module",
+   "name": "initializeDatabase (cmd/recommendation)",
+   "summary": "Startup module: builds 80 test hotels, connects to MongoDB, seeds when empty.",
+   "details": {
+    "class": "initializeDatabase (package main)",
+    "note": "builds 80 hardcoded test Hotel docs (6 explicit + 74 generated), connects to mongodb://<RecommendMongoAddress>, SeedsOnce on recommendation-db.recommendation with hotelId index; returns client + close func; log.Panic on connect error, log.Fatal on seed error"
+   },
+   "source_file": "cmd/recommendation/db.go",
+   "source_line": 21,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:49+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:comp:load-recommendations",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "component",
+   "kind": "module",
+   "name": "loadRecommendations",
+   "summary": "Startup loader: reads the whole recommendation collection into the in-memory map (error paths under-logged).",
+   "details": {
+    "class": "loadRecommendations",
+    "functions": [
+     "Find(bson.D{}) once at startup (server.go:116) read",
+     "SeedOnce write in cmd/recommendation/db.go:77 when empty"
+    ],
+    "note": "bug in current code: Msgf format string 'Failed get hotels data: ' has no %s verb so the error text is dropped (server.go:118 and :124); the curr.All error return is discarded and the second if re-checks the stale Find error, so a read failure after a successful Find is never logged and the service silently serves an empty hotels map"
+   },
+   "source_file": "services/recommendation/server.go",
+   "source_line": 114,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:46:15+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:comp:Server",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "component",
+   "kind": "service_class",
+   "name": "recommendation.Server",
+   "summary": "Main gRPC server: loads hotels into memory, serves recommendations, registers in consul.",
+   "details": {
+    "class": "recommendation.Server",
+    "fields": "hotels map[string]Hotel, uuid, Tracer, Port, IpAddr, MongoClient, Registry",
+    "note": "Run() starts gRPC server on :Port (config RecommendPort), keepalive 120s, optional TLS via tls.GetServerOpt, registers srv-recommendation in consul, deregisters on shutdown; hotels map is the only state (loaded once from mongo at startup)",
+    "port_config": "RecommendPort (8085 live)"
+   },
+   "source_file": "services/recommendation/server.go",
+   "source_line": 28,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:44:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:geoindex",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hailocab/go-geoindex",
+   "summary": "Geo distance computation for 'dis' recommendation mode.",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v0.0.0-20160127134810",
+    "role": "geoindex.Distance for the dis (distance) scoring in GetRecommendations, server.go:100"
+   },
+   "source_file": "go.mod",
+   "source_line": 9,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:consul-api",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hashicorp/consul/api",
+   "summary": "Consul API client for service registration.",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.26.1 (consul API; consul core replaced to v1.15.7 in go.mod)",
+    "role": "HTTP agent API for register/deregister via registry.Client"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:prometheus-client",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/prometheus/client_golang",
+   "summary": "Prometheus client (metrics + /metrics endpoint).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.17.0",
+    "role": "promauto metrics + /metrics HTTP listener on METRICS_PORT (9085 live)"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:zerolog",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "Logging library (stdout, console format).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.31.0",
+    "role": "structured logging to stdout (zerolog.ConsoleWriter in obs.Init), global level from LOG_LEVEL"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:jaeger-client",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/uber/jaeger-client-go",
+   "summary": "Jaeger client (tracer + UDP reporter).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v2.30.0+incompatible",
+    "role": "jaeger client: probabilistic sampler + UDP reporter (mon:6831)"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver (startup read + seed only).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.12.2",
+    "role": "mongo client: connect, SeedOnce insert, Find at startup; command latency monitor in obs.ClientOptions"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:grpc",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework (server, health, keepalive).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v1.56.3",
+    "role": "gRPC server + health service (grpc.health.v1), keepalive params"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:dep:grpc-opentracing",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "dependency",
+   "kind": "library",
+   "name": "grpc-ecosystem/grpc-opentracing",
+   "summary": "OpenTracing gRPC interceptor (jaeger spans).",
+   "details": {
+    "answers": "depends",
+    "declared_version": "v0.0.0-20180507213350",
+    "role": "otgrpc.OpenTracingServerInterceptor: server span per gRPC call"
+   },
+   "source_file": "go.mod",
+   "source_line": 8,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:route:Recommendation/GetRecommendations",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Recommendation/GetRecommendations",
+   "summary": "gRPC route: returns hotel ids scoring best on distance (dis), rate, or price from an in-memory snapshot.",
+   "details": {
+    "handler": "(*Server).GetRecommendations",
+    "in_memory_only": "hotels map loaded once at startup; no per-request DB access",
+    "method": "gRPC",
+    "note": "default branch logs warn 'Wrong require parameter' and returns empty HotelIds (no error)",
+    "path": "Recommendation/GetRecommendations",
+    "require_values": [
+     "dis (closest: -distance/1000)",
+     "rate (highest rate)",
+     "price (highest price)"
+    ],
+    "returns": "hotel ids with the best score (all tied)",
+    "service_node": "svc:hotel-recommendation"
+   },
+   "source_file": "services/recommendation/server.go",
+   "source_line": 91,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:44:34+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:route:health",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "gRPC health (grpc.health.v1)",
+   "summary": "gRPC health endpoint (registered by obs.ServeGRPC) used by consul's 5s check.",
+   "details": {
+    "handler": "grpc health service registered by obs.ServeGRPC (obs/lifecycle.go:20-22), status set SERVING at startup, Shutdown() on SIGTERM/SIGINT",
+    "note": "used by consul's 5s gRPC check registered at registry.Client.Register (registry/registry.go:91)",
+    "path": "grpc.health.v1.Health/Check"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 20,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:44:38+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:api:consul",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent (vps1:8500)",
+   "summary": "Consul register/deregister of srv-recommendation with a 5s gRPC health check.",
+   "details": {
+    "answers": "calls",
+    "host": "vps1:8500",
+    "protocol": "HTTP consul API",
+    "target_service": "consul",
+    "what": "ServiceRegister('srv-recommendation', gRPC check 5s/2s, DeregisterCriticalServiceAfter 30m) at startup; ServiceDeregister(uuid) on SIGTERM/SIGINT (obs.ServeGRPC) and in Server.Shutdown"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 77,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:api:jaeger",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent (mon:6831/udp)",
+   "summary": "Jaeger span reporting for gRPC requests, 1% probabilistic sampling by default.",
+   "details": {
+    "answers": "calls",
+    "host": "mon:6831/udp",
+    "protocol": "UDP (thrift) to jaeger agent",
+    "sampler": "probabilistic, default 0.01 (JAEGER_SAMPLE_RATIO env can raise it, capped at 1)",
+    "spans": "server span per gRPC call via otgrpc.OpenTracingServerInterceptor(s.Tracer) in services/recommendation/server.go:60; LogSpans false, BufferFlushInterval 1s",
+    "target_service": "jaeger"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 28,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:api:mongo",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongod@recommendation (vps3:27020)",
+   "summary": "MongoDB (db recommendation-db) read once at startup into the in-memory hotels map; seeded with 80 test docs when empty.",
+   "details": {
+    "answers": "calls",
+    "host": "vps3:27020",
+    "protocol": "mongo wire protocol",
+    "target_service": "mongodb (x8) / mongod@recommendation",
+    "when": "startup only: SeedOnce (EstimatedDocumentCount + InsertMany if empty, index on hotelId) in cmd/recommendation/db.go:77, and Find(bson.D{}) in services/recommendation/server.go:116; 30s context timeout in obs/seed.go:16; no client-side timeout set via obs.ClientOptions; no per-request DB access (map cached in memory)"
+   },
+   "source_file": "cmd/recommendation/main.go",
+   "source_line": 37,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:22+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:log:journal",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journal (journalctl -u hotel@recommendation)",
+   "summary": "Application log: zerolog console to stdout, captured by journald (systemd unit hotel@recommendation).",
+   "details": {
+    "format": "zerolog console writer: timestamp RFC3339, no color, Caller, field svc=recommendation; every log line counted in app_log_messages_total",
+    "note": "stderr also goes to journal; stdout/stderr are both captured by systemd journal (no StandardOutput= override in the unit)",
+    "records": "startup sequence (config read, mongo connect+seed, consul register), 'Got error while reading config: %v' on config error, 'Wrong require parameter: %v' warn per invalid request, 'Failed get hotels data: ' on startup mongo read errors, interceptor errors (method/code), graceful stop messages",
+    "source_command": "journalctl -u hotel@recommendation"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:setting:config-path",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "HOTEL_CONFIG",
+   "summary": "Env: path of the service config file.",
+   "details": {
+    "name": "HOTEL_CONFIG",
+    "note": "from systemd unit hotel@.service Environment=HOTEL_CONFIG=/etc/hotel/config.json",
+    "what": "path of the config JSON; obs.ConfigPath() falls back to config.json in the working directory (/opt/hotel/current per unit)"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 65,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:setting:tune-env",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "LOG_LEVEL / GC",
+   "summary": "Tune env vars (log level, GC percent) from /etc/hotel/recommendation.env.",
+   "details": {
+    "name": "LOG_LEVEL / GC",
+    "note": "read by tune.Init() in main.go:20; defaults: log level info (empty value maps to ERROR level per switch), GC percent 100; live value in /etc/hotel/recommendation.env is unreadable (root-only env file, access refused)",
+    "what": "tune env: global zerolog level + runtime.GCPercent; MEMC_TIMEOUT exists in tune but recommendation has no memcache usage"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 96,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:setting:metrics-tls-jaeger",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "METRICS_PORT / TLS / JAEGER_SAMPLE_RATIO",
+   "summary": "Env: metrics port (9085), optional gRPC TLS, jaeger sample ratio.",
+   "details": {
+    "name": "METRICS_PORT / TLS / JAEGER_SAMPLE_RATIO",
+    "note": "METRICS_PORT: live 9085 verified via ss on vps2; no listener when unset (obs.Init:92). TLS: optional; when set to true/1 it loads x509/server_cert.pem + x509/server_key.pem from CWD and serves gRPC over TLS (unverified whether set in the live env file); when set to a cipher-suite name the suite is pinned (unverified). JAEGER_SAMPLE_RATIO: default 0.01, cap 1 (unverified live value).",
+    "what": "metrics listener port (9085), optional gRPC TLS (certs from x509/ in /opt/hotel/current), jaeger sample ratio"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 92,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:setting:recommend-keys",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "setting",
+   "name": "config.json Recommend* keys",
+   "summary": "Config keys: RecommendPort, RecommendIP, RecommendMongoAddress.",
+   "details": {
+    "name": "RecommendPort / RecommendIP / RecommendMongoAddress",
+    "note": "values live in /etc/hotel/config.json (root-only 0640; repo config.json is the docker-compose default: RecommendPort=8085, RecommendMongoAddress=mongodb-recommendation:27017 — the production values are unverified beyond the live ports); main.go reads result[RecommendPort] as the listen port (vps2:8085 verified via ss) and result[RecommendMongoAddress] as the mongo URI (vps3:27020 per L1 map)",
+    "what": "the three config keys main.go uses"
+   },
+   "source_file": "cmd/recommendation/main.go",
+   "source_line": 37,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:45:33+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-recommendation:table:recommendation",
+   "level": 2,
+   "service": "hotel recommendation",
+   "type": "resource",
+   "kind": "table",
+   "name": "recommendation-db.recommendation",
+   "summary": "Only collection: 80 test hotels (hotelId/lat/lon/rate/price), seeded at startup, read once into memory.",
+   "details": {
+    "columns": [
+     "hotelId",
+     "lat",
+     "lon",
+     "rate",
+     "price"
+    ],
+    "functions": [
+     "SeedOnce (write) inserts 80 test hotels when empty in cmd/recommendation/db.go:77",
+     "loadRecommendations (read) in services/recommendation/server.go:114 — Find(bson.D{}) at startup into in-memory map keyed by hotelId",
+     "GetRecommendations serves from the in-memory map (no per-request DB)"
+    ],
+    "note": "db=recommendation-db, collection=recommendation; on mongod@recommendation vps3:27020"
+   },
+   "source_file": "cmd/recommendation/db.go",
+   "source_line": 76,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:46:19+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 250,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 263,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:comp:load-recommendations",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:46:19+00:00"
+  },
+  {
+   "id": 251,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:comp:obs-interceptor",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 252,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:comp:registry-client",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 246,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:route:Recommendation/GetRecommendations",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 247,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:route:health",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 256,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:table:recommendation",
+   "type": "holds",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 249,
+   "src": "hotel-recommendation:route:Recommendation/GetRecommendations",
+   "dst": "hotel-recommendation:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 248,
+   "src": "hotel-recommendation:route:Recommendation/GetRecommendations",
+   "dst": "hotel-recommendation:comp:obs-interceptor",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 255,
+   "src": "hotel-recommendation:comp:Server",
+   "dst": "hotel-recommendation:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "spans emitted per gRPC request via otgrpc.OpenTracingServerInterceptor(s.Tracer) wired in Server.Run"
+   },
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 253,
+   "src": "hotel-recommendation:comp:Server",
+   "dst": "hotel-recommendation:table:recommendation",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "loadRecommendations: Find(bson.D{}) once at startup into map[string]Hotel keyed by hotelId"
+   },
+   "updated_at": "2026-12-03T10:45:58+00:00"
+  },
+  {
+   "id": 262,
+   "src": "hotel-recommendation:comp:db-init",
+   "dst": "hotel-recommendation:api:mongo",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "startup connect + seed"
+   },
+   "updated_at": "2026-12-03T10:45:58+00:00"
+  },
+  {
+   "id": 261,
+   "src": "hotel-recommendation:comp:db-init",
+   "dst": "hotel-recommendation:table:recommendation",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "note": "SeedOnce: InsertMany of 80 hardcoded hotels only when EstimatedDocumentCount==0, then CreateOne index {hotelId:1}; 30s timeout"
+   },
+   "updated_at": "2026-12-03T10:45:58+00:00"
+  },
+  {
+   "id": 264,
+   "src": "hotel-recommendation:comp:load-recommendations",
+   "dst": "hotel-recommendation:table:recommendation",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "loadRecommendations: Find(bson.D{}) once at startup into map[string]Hotel keyed by hotelId"
+   },
+   "updated_at": "2026-12-03T10:46:19+00:00"
+  },
+  {
+   "id": 254,
+   "src": "hotel-recommendation:comp:registry-client",
+   "dst": "hotel-recommendation:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "note": "Register at startup, Deregister on SIGTERM/SIGINT and Shutdown"
+   },
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  },
+  {
+   "id": 257,
+   "src": "svc:hotel-recommendation",
+   "dst": "hotel-recommendation:log:journal",
+   "type": "writes_to",
+   "details": {},
+   "updated_at": "2026-12-03T10:45:48+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "5 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "8 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

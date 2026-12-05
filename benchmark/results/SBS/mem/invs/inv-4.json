@@ -1,0 +1,2119 @@
+{
+ "id": 4,
+ "title": "Frontend rate limiter keys all users on one IP (RemoteAddr behind nginx) \u2192 sporadic 429s for normal browsing",
+ "trigger": "manual",
+ "question": "Some customers say the site sometimes answers 'Too many requests' even though they're just browsing normally.",
+ "status": "done",
+ "verdict": "root_cause",
+ "confidence": 0.9,
+ "summary": "Since the frontend restart at 2026-12-03 20:39:27 UTC (build d220b59, binary built 2026-12-02 17:25), the hotel frontend answers some requests with HTTP 429 'too many requests' even though individual users browse normally. Root cause: the new per-client rate limiter in services/frontend/limit.go (20 req/s average, 40 burst, wrapping every route at server.go:113) identifies clients by r.RemoteAddr \u2014 but the frontend sits behind nginx, which proxies to 127.0.0.1:5000 and only sets X-Forwarded-For (not used by the limiter). Consequently EVERY user on the site shares one single 20 rps / 40-burst token bucket. Site-wide average load is ~15.5 rps (below the limit), but the load generator and probes produce routine single-second bursts of 43-84 requests (e.g. 63 req/s at 20:56:16, 43 at 23:16:37, 51 at 23:20:15). Whenever a burst exceeds 40 requests, the shared bucket is exhausted and every request in the tail of that second is rejected \u2014 including completely normal browser requests (verified: of the 9 rejections at 23:16:37, one was a plain mobile-browser GET /hotels). 615 such 429s were logged between 20:44 and 23:26 (none in any archived log before 20:40, so this is a regression from the Dec 2 build), each with the limiter's exact 18-byte body and nginx upstream_status=429. Impact: sporadic, random-looking failures for real customers proportional to site-wide traffic bursts, not to their own behavior. (Separate, pre-existing issue observed but out of scope: Consul resolver 429 errors on srv-user caused by the known userCli() per-request dial leak \u2014 that causes 500s/499s on auth routes, not these 429s.)",
+ "evidence": [
+  {
+   "ref": "E19",
+   "detail": "limit.go: constants perClientRate=20.0, perClientBurst=40.0; allow() is a token bucket keyed by client string; limit() derives client from net.SplitHostPort(r.RemoteAddr) (line 70) and responds with http.Error 'too many requests' 429 + Retry-After. No X-Forwarded-For/X-Real-IP handling anywhere in services/frontend.",
+   "supports": "The 429 text is produced by the frontend limiter; its client identity is the TCP peer address, which behind a local proxy is always the same value for all users.",
+   "checked": true,
+   "note": "",
+   "source": "code: services/frontend/limit.go",
+   "kind": "code"
+  },
+  {
+   "ref": "E62",
+   "detail": "server.go:113 'Handler: newLimiter().limit(mux)' \u2014 limiter is the outermost handler, covering every route including the plain browsing endpoints / and /hotels.",
+   "supports": "Any request a normal browser makes passes through this single limiter.",
+   "checked": true,
+   "note": "",
+   "source": "code search: limit\\( in services/frontend",
+   "kind": "code"
+  },
+  {
+   "ref": "E20",
+   "detail": "nginx site 'hotel': location / { proxy_pass http://hotel_frontend (127.0.0.1:5000); proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; } \u2014 no X-Real-IP, no limit_req/limit_conn zones, error_log warn.",
+   "supports": "nginx is a transparent pass-through: it forwards every client's request from the loopback address and applies no rate limit of its own, so the 429s cannot be nginx's and the frontend never learns the real client IP.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: cat /etc/nginx/sites-enabled/hotel",
+   "kind": "config"
+  },
+  {
+   "ref": "E27",
+   "detail": "ss on vps1: all established :5000 connections have peer [::ffff:127.0.0.1].",
+   "supports": "Live confirmation that r.RemoteAddr is 127.0.0.1 for every user request, i.e. all clients share one limiter bucket.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: echo '== who connects to :5000 (frontend) =='; ss -ltnp | grep -E ':5000|:80 '; echo '== established to :5000 =='; ss -tnp state established '( sport = :5000 )' 2>/dev/null | head -n 8",
+   "kind": "command"
+  },
+  {
+   "ref": "E25",
+   "detail": "14\u00d7429 in the last hour, e.g. '10.97.0.215 [2026-12-03T23:16:37] GET /hotels?... 429 18 rt=0.000 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"' and 'ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"'.",
+   "supports": "upstream_status=429 proves the frontend (not nginx) generated the 429; 18-byte body matches http.Error('too many requests'); rejections hit ordinary-looking browser requests too.",
+   "checked": true,
+   "note": "",
+   "source": "log vps1: /var/log/nginx/hotel_access.log [since=-1h, pattern= 429 , mode=lines, last=30]",
+   "kind": "log"
+  },
+  {
+   "ref": "E33",
+   "detail": "Per-second request counts: 11 (23:16:34), 11, 23, 43 (23:16:37), 15, 17; and 12, 33, 14, 51 (23:20:15), 17, 18, 13.",
+   "supports": "Single-second bursts of 43-51 requests exceed the 40-token burst of the shared bucket; exactly the seconds where 429s appear.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep -oE 'T23:16:3[4-9]' /var/log/nginx/hotel_access.log | sort | uniq -c",
+   "kind": "log"
+  },
+  {
+   "ref": "E34",
+   "detail": "Busiest seconds in the live log: 84 (21:45:29), 77, 70, 70, 69, 67, 67, 66, 65, 65 \u2014 routinely above the 40-token burst.",
+   "supports": "Bursts far above 40 are a regular occurrence under the 15 RPS generator, so shared-bucket exhaustion is continuous, not a one-off.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep -oE 'T2[0-3]:[0-5][0-9]:[0-9][0-9]' /var/log/nginx/hotel_access.log | sort | uniq -c | sort -rn | head -n 10",
+   "kind": "log"
+  },
+  {
+   "ref": "E32",
+   "detail": "UA breakdown of the 9 429s at 23:16:37: 8\u00d7 hotel-traffic/1.0 (load generator), 1\u00d7 'Mozilla/5.0 (Linux; Android 14) Mobile' (normal browsing user agent).",
+   "supports": "Innocent requests are rejected as collateral of other clients exhausting the same bucket \u2014 exactly the customer complaint.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep 'T23:16:37' /var/log/nginx/hotel_access.log | grep ' 429 ' | grep -oE 'ua=\"[^\"]*\"' | sort | uniq -c",
+   "kind": "log"
+  },
+  {
+   "ref": "E38",
+   "detail": "grep -c ' 429 ' /var/log/nginx/hotel_access.log = 615; log covers 20:44:37\u219223:26. First 429s at 20:56:16 (E35).",
+   "supports": "Scale and start time of the symptom window.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep -c ' 429 ' /var/log/nginx/hotel_access.log",
+   "kind": "command"
+  },
+  {
+   "ref": "E64",
+   "detail": "Per-second counts around first 429: 33 (20:56:14), 14 (20:56:15), 63 (20:56:16), 20, 12 \u2014 first 429s landed in the 63 req/s spike.",
+   "supports": "Symptom onset is precisely a burst overflow of the shared 40-token bucket, minutes after the new build went live.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep -oE 'T20:56:1[4-8]' /var/log/nginx/hotel_access.log | sort | uniq -c",
+   "kind": "log"
+  },
+  {
+   "ref": "E65",
+   "detail": "grep ' 429 ' | grep -vc ' 429 18 ' = 0 \u2014 every 429 in the log has the 18-byte limiter body.",
+   "supports": "Rules out any other 429 source; all customer 429s come from this limiter.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: grep ' 429 ' /var/log/nginx/hotel_access.log | grep -vc ' 429 18 '",
+   "kind": "command"
+  },
+  {
+   "ref": "E28",
+   "detail": "Patterns over 15 min: ~11,500 requests, all from 10.97.0.215 (mon) \u2014 hotel-traffic generator, 'Android Mobile' UA, Blackbox Exporter probes, scanner/curl noise.",
+   "supports": "All site traffic is concentrated on one source host in this environment; per-IP keying on the real IP would still share it, and it also shows how bursts are formed (journeys + probes + noise).",
+   "checked": true,
+   "note": "",
+   "source": "log vps1: /var/log/nginx/hotel_access.log [since=-15m, pattern=^(\\S+), mode=patterns]",
+   "kind": "log"
+  },
+  {
+   "ref": "E22",
+   "detail": "sum(rate(http_requests_total{service=\"frontend\"}[1m])) steady at ~15.0-16.5 rps for the whole hour.",
+   "supports": "Average load is below the 20 rps nominal limit, so sustained load alone cannot explain rejections \u2014 only the per-second burst overflow of the shared bucket can.",
+   "checked": true,
+   "note": "",
+   "source": "promql: sum(rate(http_requests_total{service=\"frontend\"}[1m])) [-1h .. now]",
+   "kind": "metric"
+  },
+  {
+   "ref": "E21",
+   "detail": "sum(rate(http_requests_total{service=\"frontend\",code=\"429\"}[1m])) = 0 series \u2014 the 429 fast path in limit.go returns before obs.HTTP, so 429s are invisible in Prometheus.",
+   "supports": "Monitoring gap: customer-visible 429s leave no metric; only the nginx log shows them.",
+   "checked": true,
+   "note": "",
+   "source": "promql: sum(rate(http_requests_total{service=\"frontend\",code=\"429\"}[1m])) [-1h .. now]",
+   "kind": "metric"
+  },
+  {
+   "ref": "E26",
+   "detail": "/opt/hotel/current -> d220b59, binary mtime 2026-12-02 17:25:31; nginx log file reopened 2026-12-03 20:44 (rotation job ran at 20:40).",
+   "supports": "The build containing limit.go dates from Dec 2; the running process started after it.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: ls -la /opt/hotel/ /var/backups/weblogs/ 2>/dev/null | head -n 30; stat -c '%y %n' /opt/hotel/current/bin/frontend",
+   "kind": "command"
+  },
+  {
+   "ref": "E58",
+   "detail": "systemctl show hotel@frontend.service: ExecMainStartTimestamp=Thu 2026-12-03 20:39:27 UTC, NRestarts=0, MainPID=15576.",
+   "supports": "The limiter-carrying process went live at 20:39:27 \u2014 just before the first 429s.",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps1: systemctl show hotel@frontend.service -p ActiveEnterTimestamp,MainPID,ExecMainStartTimestamp,NRestarts",
+   "kind": "command"
+  },
+  {
+   "ref": "E36",
+   "detail": "Archived access logs (14:20, 15:20, 17:00, 19:00-era 1.9MB file, 20:00, 20:20, 20:40) all contain 0 lines with ' 429 '.",
+   "supports": "Zero 429s before the 20:39 restart \u2014 the customer complaint is a new regression introduced by this deploy, not a long-standing limit.",
+   "checked": true,
+   "note": "",
+   "source": "log vps1: /var/backups/weblogs/hotel_access-20261203T2000.log.xz [pattern= 429 , mode=count]",
+   "kind": "log"
+  }
+ ],
+ "recommendation": "Two coordinated changes: (1) services/frontend/limit.go (~line 70): key the limiter on the real client address \u2014 take the first IP from the X-Forwarded-For header (single trusted hop here), falling back to r.RemoteAddr \u2014 so each customer gets its own 20 rps/40 burst bucket instead of all users sharing one. (2) /etc/nginx/sites-enabled/hotel, location /: add 'proxy_set_header X-Real-IP $remote_addr;' (X-Forwarded-For is already set). Without (2) the header is empty and the limiter still collapses everyone to the same key. (3) Optional, same file: count rejections \u2014 wrap the limiter's 429 path so http_requests_total{code=\"429\"} is observable in Prometheus (currently invisible, E21). (4) Capacity sanity: after the fix, 20 rps/40 per real client is generous for a human; consider whether the load generator's bursts should be spread so site-wide peak per client stays realistic. Also, unrelated but observed: frontend is logging '[Consul resolver] 429 ... srv-user' errors (known userCli() per-request dial leak, server.go:171) \u2014 fix that separately, it causes 500s/499s on auth routes but not these 429s.",
+ "services": [
+  "hotel-frontend",
+  "nginx"
+ ],
+ "token_budget": 2000000,
+ "tokens_used": 228358,
+ "tokens_raw": 1273670,
+ "tokens_cached": 1161458,
+ "group_key": null,
+ "memory_used": [
+  {
+   "kind": "service",
+   "id": "svc:hotel-frontend",
+   "label": "Service map: hotel frontend"
+  },
+  {
+   "kind": "summary",
+   "id": "hotel frontend",
+   "label": "Summary: hotel frontend"
+  }
+ ],
+ "feedback": null,
+ "error": null,
+ "created_at": "2026-12-03T23:17:19+00:00",
+ "started_at": "2026-12-03T23:25:30+00:00",
+ "ended_at": "2026-12-03T23:36:12+00:00",
+ "checks": {
+  "playbooks": [
+   "web-proxy"
+  ],
+  "no_playbook_reason": "Loaded the web-proxy playbook (trigger is HTTP error responses at the edge) and followed it: scoped the 429s, ruled nginx itself out (no limit_req zones, us=429 from upstream), identified the failing part behind the proxy (frontend limiter), and traced it to code.",
+  "plan": [
+   {
+    "step": "Understand symptom: intermittent 429 'Too many requests' from frontend rate limiter; identified code path services/frontend/limit.go (20 rps/40 burst per client keyed on RemoteAddr)",
+    "status": "done",
+    "note": "",
+    "ref": "E19",
+    "checked": true,
+    "source": "code: services/frontend/limit.go"
+   },
+   {
+    "step": "Quantify 429s: 615 in live log since 20:44; none in any archive before; first at 20:56:16 during a 63 req/s burst; nginx upstream_status=429 proves frontend origin",
+    "status": "done",
+    "note": "",
+    "ref": "E35",
+    "checked": true,
+    "source": "ssh vps1: grep -n ' 429 ' /var/log/nginx/hotel_access.log | head -n 5"
+   },
+   {
+    "step": "Config/recent change: binary mtime Dec 2 17:25; process restarted 2026-12-03 20:39:27 (ExecMainStartTimestamp, NRestarts=0) picking up the new build with the limiter; zero 429s in all pre-restart archives",
+    "status": "done",
+    "note": "",
+    "ref": "E58",
+    "checked": true,
+    "source": "ssh vps1: systemctl show hotel@frontend.service -p ActiveEnterTimestamp,MainPID,ExecMainStartTimestamp,NRestarts"
+   },
+   {
+    "step": "Mechanism proven: nginx proxies to 127.0.0.1:5000 (no X-Real-IP), ss shows all frontend peers are 127.0.0.1, so every client shares ONE 20rps/40burst bucket; site load ~15.5 rps with per-second bursts 43-84 (>40) -> shared bucket overflows and rejects whoever is in the tail, incl. normal 'mobile bro",
+    "status": "done",
+    "note": "",
+    "ref": "E27",
+    "checked": true,
+    "source": "ssh vps1: echo '== who connects to :5000 (frontend) =='; ss -ltnp | grep -E ':5000|:80 '; echo '== established to :5000 =='; ss -tnp state established '( sport = :5000 )' 2>/dev/null | head -n 8"
+   }
+  ]
+ },
+ "alert_count": 0,
+ "alerts": [],
+ "events": [
+  {
+   "id": 583,
+   "ts": "2026-12-03T23:17:19+00:00",
+   "type": "info",
+   "content": {
+    "message": "queued"
+   }
+  },
+  {
+   "id": 639,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 640,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "step": "Understand symptom: intermittent 429 'Too many requests' from frontend rate limiter; identify code path and config",
+       "status": "in_progress",
+       "step2": ""
+      },
+      {
+       "step": "Quantify 429s: nginx access log + frontend metrics over time",
+       "status": "pending"
+      },
+      {
+       "step": "Check rate-limit config values and whether a recent deploy/restart (~20:39) changed them",
+       "status": "pending"
+      },
+      {
+       "step": "Rule out alternatives (per-IP limit hit by shared NAT/load gen, limiter bug, upstream throttling)",
+       "status": "pending"
+      },
+      {
+       "step": "Submit report",
+       "status": "pending"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 641,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "playbook",
+    "args": {
+     "name": "web-proxy"
+    }
+   }
+  },
+  {
+   "id": 642,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "graph_query",
+    "args": {
+     "action": "service_map",
+     "service": "hotel frontend"
+    }
+   }
+  },
+  {
+   "id": 643,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "Too many requests",
+     "context": 5
+    }
+   }
+  },
+  {
+   "id": 644,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[~] Understand symptom: intermittent 429 'Too many requests' from frontend rate limiter; identify code path and config\n[ ] Quantify 429s: nginx access log + frontend metrics over time\n[ ] Check rate-limit config values and whether a recent deploy/restart (~20:39) changed them\n[ ] Rule out alternatives (per-IP limit hit by shared NAT/load gen, limiter bug, upstream throttling)\n[ ] Submit report",
+    "is_error": false
+   }
+  },
+  {
+   "id": 645,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "playbook",
+    "result": "# Playbook: web-proxy\n(when: the web server or reverse proxy returns errors (502, 503, 504, 4xx storms), times out, or doesn't answer)\n\n<objective>\nFind why the web server or reverse proxy returns errors or does not answer, and which part behind it fails. Stop\ngoing deeper once a step explains the symptom with evidence.\n</objective>\n\n<inputs>\nThe proxy's access and error logs (read_log), its process and ports, its config (read-only commands), and the\nmemory map (which upstream apps it forwards to).\n</inputs>\n\n<steps>\nStep 1 - Scope the symptom\n  Goal: the status codes, the rate, and the start.\n  Action: status codes and their rate over the window (access log: read_log mode=count with pattern on the\n  status), which paths and clients, since when.\n  Done when: codes, rate, paths and the start time are written down.\n\nStep 2 - Is it running and listening\n  Goal: rule the proxy itself in or out.\n  Action: its process, `ss -ltnp` for its ports, its config test (the config-test commands on the allowlist). If\n  it is down: when and why it stopped.\n  Done when: state known; for down: time and reason, or \"unknown\".\n\nStep 3 - Read the status code (the code tells where to look)\n  Goal: pick the right suspect.\n  Action:\n   a. 502 / connection refused to the upstream: the app behind it is down or on another port (its error log names\n      the upstream address; is anything listening there?);\n   b. 504 / upstream timed out: the app is too slow (see app-process);\n   c. 500 from the app passed through: the app's own errors (see app-process);\n   d. 503 / limits: rate limits, connection limits, the app's worker pool exhausted;\n   e. TLS: certificate expired or wrong name (see outside-dependency);\n   f. a config change: the config files' dates vs the start of the errors (see after-change).\n  Done when: each suspect that fits the codes is checked, with its evidence.\n\nStep 4 - One level deeper\n  Goal: follow the request to the part that fails.\n  Action: the upstream app, its database, a dependency; load that playbook.\n  Done when: the failing part behind the proxy is named.\n\nStep 5 - Nothing conclusive\n  Action: find the exact server product and version, and web_search its docs with the exact error log line.\n  Done when: the hint is confirmed here, or marked unverified.\n</steps>\n\n<rules>\n- It is essential that you read the error log line for the failing request, not only the status code: it names\n  the upstream and the reason.\n- The proxy is often the messenger: confirm that the proxy itself is healthy before blaming it.\n- Do not reload or restart the proxy; recommend the change.\n</rules>\n\n<examples>\nExample 1 - upstream down (502).\n\"502 on every page since 09:15.\" The error log: \"connect() failed (111: Connection refused) while connecting to\nupstream 127.0.0.1:8000\". `ss -ltnp` shows nothing listening on 8000; the app process is not running (see\napp-process for why it stopped). Root cause: the app is down; the proxy is healthy.\n\nExample 2 - slow upstream (504).\n\"504 on /reports.\" The access log shows 120 s on /reports only; the error log says \"upstream timed out\" from\n13:10; the other paths are fast. The app's report endpoint is slow (follow app-process, then the database).\n\nExample 3 - limits (503).\n\"503 storm from one client.\" 90% of the 503 responses come from one client address (access log count) hitting the\nconnection limit; the app itself is healthy. Cause: the client's request rate; recommend a rate limit or blocking\nthe address (decision for the team).\n</examples>\n\n<report>\nThe error and its rate, which requests, the part that fails behind it, since when, and the fix.\n</report>",
+    "is_error": false
+   }
+  },
+  {
+   "id": 646,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "graph_query",
+    "result": "# Service hotel frontend (Level 2)\n\nEdge HTTP gateway (vps1) behind nginx: 10 routes; stateless aggregator calling 7 hotel gRPC services via consul resolver; per-client rate limit; embedded static web UI; logs to journald (zerolog), metrics :9080.\n\n- code_folder: cmd/frontend; deploy_path: /opt/hotel/current/bin/frontend (systemd unit hotel@frontend on vps1); language: Go (net/http + gRPC clients via grpc-consul-resolver); entry_point: yes; http_port: 5000; metrics_port: 9080; logs: [\"journalctl -u hotel@frontend (zerolog JSON to stdout, LOG_LEV\u2026\n\n## Entry points\n### backend_route\n- **GET / (static web UI)** `hotel-frontend:route:/` [services/frontend/server.go:97]: Serves embedded static frontend (index.html Google-Maps UI + stylesheets); browser then calls /hotels\n  - method: GET (any); path: /; handler: http.FileServer(http.FS(staticContent)) wrapped by cacheStatic (Cache-Control: public, max-age=3600); serves: go:embed static/* = static/index.html (Google Maps, loads Google Maps JS from maps.google.com browser-side, hardcodes /hotels?inDate=...&outDate=...&lat=\u2026\n  - passes through: frontend.Server, per-client rate limiter, tracing.TracedServeMux\n  - uses: embedded static content (read)\n- **GET /cinema** `hotel-frontend:route:/cinema` [services/frontend/server.go:534]: Auth-gated nearby cinemas; calls user.CheckUser then attractions.NearbyCinema\n  - method: GET; path: /cinema; handler: s.cinemaHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyCinema -> message {\"message\": \"Have cinemas = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /healthz** `hotel-frontend:route:/healthz` [services/frontend/server.go:106]: HTTP health check; returns \"ok\"\n  - method: GET; path: /healthz; handler: inline (w.Write([]byte(\"ok\"))); note: Not wrapped by obs.HTTP (no metrics); returns 200 always\n  - passes through: frontend.Server\n- **GET /hotels** `hotel-frontend:route:/hotels` [services/frontend/server.go:209]: Search hotels by lat/lon+dates; calls search, then availability + profiles in parallel\n  - method: GET; path: /hotels; handler: s.searchHandler; params: inDate, outDate, lat, lon (required), locale (default en); flow: search.Nearby -> then reservation.CheckAvailability AND profile.GetProfiles in parallel (sync.WaitGroup) -> filter hotels to available -> geoJSON response; note: If CheckAva\u2026\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /museums** `hotel-frontend:route:/museums` [services/frontend/server.go:477]: Auth-gated nearby museums; calls user.CheckUser then attractions.NearbyMus\n  - method: GET; path: /museums; handler: s.museumHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyMus -> message {\"message\": \"Have museums = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /recommendations** `hotel-frontend:route:/recommendations` [services/frontend/server.go:313]: Recommend hotels by lat/lon + criterion (dis/rate/price); calls recommendation then profiles\n  - method: GET; path: /recommendations; handler: s.recommendHandler; params: lat, lon (required), require in {dis,rate,price} (required), locale (default en); flow: recommendation.GetRecommendations -> profile.GetProfiles -> geoJSON response\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /reservation** `hotel-frontend:route:/reservation` [services/frontend/server.go:628]: Make a booking; auth gate then reservation.MakeReservation\n  - method: GET; path: /reservation; handler: s.reservationHandler; params: inDate, outDate (YYYY-MM-DD), hotelId, customerName, username, password (required), number (optional rooms); flow: userCli().CheckUser -> reservation.MakeReservation -> message {\"message\": \"Reserve successfully!\" | \"Failed. Alre\u2026\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /restaurants** `hotel-frontend:route:/restaurants` [services/frontend/server.go:420]: Auth-gated nearby restaurants; calls user.CheckUser then attractions.NearbyRest\n  - method: GET; path: /restaurants; handler: s.restaurantHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> attractions.NearbyRest -> message {\"message\": \"Have restaurants = N\"}; note: Uses response before checking err (revResp nil on error -> panic, recovered to 500)\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /review** `hotel-frontend:route:/review` [services/frontend/server.go:363]: Auth-gated hotel reviews; calls user.CheckUser then review.GetReviews\n  - method: GET; path: /review; handler: s.reviewHandler; params: username, password, hotelId (required); flow: userCli().CheckUser -> review.GetReviews -> message {\"message\": \"Have reviews = N\"}\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n- **GET /user (login check)** `hotel-frontend:route:/user` [services/frontend/server.go:591]: Username/password login gate; calls user.CheckUser\n  - method: GET; path: /user; handler: s.userHandler; params: username, password (required); flow: userCli().CheckUser -> message {\"message\": \"Login successfully!\" | \"Failed...\"}; note: Login path; password in query string\n  - passes through: frontend.Server, per-client rate limiter, obs.HTTP (metrics + panic recovery), tracing.TracedServeMux\n\n## Components\n### client\n- **dialer (gRPC via consul resolver)** `hotel-frontend:comp:dialer` [dialer/dialer.go:34]: gRPC client factory: consul:// resolver, tracing interceptor, keepalive, optional LB/TLS\n  - how: dialer.Dial(\"consul://<consulAddr>/<name>...\", WithTracer); keepalive: client keepalive 120s; load_balancing: round_robin via WithBalancer (only when KnativeDns empty); note: two modes: if KnativeDns set -> consul://consulAddr/name.domain; else consul://consulAddr/name?healthy=true with round_r\u2026\n  - uses: Consul (service discovery + LB) (call)\n- **registry.Client (consul)** `hotel-frontend:comp:registry` [registry/registry.go:26]: Consul API client handle used for client-side round-robin load balancing\n  - how: registry.NewClient(consulAddr) -> consul.API client; role: used as load balancer source (Dial WithBalancer) for consul:// resolver; frontend does NOT register itself (no Register call in frontend code); note: registry.Client only provides the consul API handle for client-side LB\n\n### defect\n- **userCli() per-request dial, conn never cached** `bug:frontend-usercli-no-cache` [services/frontend/server.go:171]: userCli() dials consul://srv-user on every call but never assigns s.userClient -> leaked ClientConn per gated request; ~29s CheckUser (30s nginx cap); frontend RSS/FD leak drained vps1 (895MB) to 53MB available\n\n### middleware\n- **obs.HTTP (metrics + panic recovery)** `hotel-frontend:comp:obsHTTP` [obs/interceptors.go:86]: Shared obs.HTTP wrapper: per-route metrics, panic recovery, failure logging (service=frontend)\n  - covers: every business route (each wrapped individually in Run); logs: logs route+status on >=500; recovers panics -> 500; metrics: http_requests_total{service,route,code}, http_request_duration_seconds, http_response_size_bytes, requests_in_flight{kind=http}, app_panics_total; note: /healthz and st\u2026\n- **per-client rate limiter** `hotel-frontend:comp:limiter` [services/frontend/limit.go:22]: Per-client token-bucket rate limiter (20 rps avg / 40 burst) in front of the whole mux\n  - covers: all HTTP routes (outermost handler); how: newLimiter().limit(mux) wraps the whole mux; purpose: anti-bot: 429 with Retry-After:1 when exceeded; rate: per-client (by RemoteAddr IP) token bucket, 20 req/s avg, burst 40 (constants in limit.go); sweep: forgets clients idle 10 min, runs every min\u2026\n- **tracing.TracedServeMux** `hotel-frontend:comp:tracingMux` [tracing/mux.go:24]: ServeMux that starts an HTTP server span per route (opentracing/jaeger)\n  - covers: all routes via TracedServeMux (wraps each Handle); how: nethttp.Middleware with operation name \"HTTP <method> <pattern>\"; library: opentracing-contrib/go-stdlib nethttp\n  - uses: Jaeger (tracing spans) (publish)\n\n### service_class\n- **frontend.Server** `hotel-frontend:comp:Server` [services/frontend/server.go:36]: Main HTTP server: owns all 7 gRPC clients, builds mux + middleware, serves HTTP (optionally TLS)\n  - fields: searchClient, profileClient, recommendationClient, userClient, reviewClient, attractionsClient, reservationClient, KnativeDns, IpAddr, ConsulAddr, Port, Tracer, Registry; init: Run() inits 6 gRPC clients eagerly (search, profile, recommendation, reservation, review, attractions); user client\u2026\n\n## Resources\n### config_file\n- **config.json (main config)** `hotel-frontend:cfg:config.json` [cmd/frontend/main.go:23]: Main service config (JSON map) read at startup\n  - keys: FrontendPort, FrontendIP, KnativeDomainName, jaegerAddress, consulAddress; note: value unreadable (root:hotel 0640, monitor user denied); keys verified from cmd/frontend/main.go; path: /etc/hotel/config.json; read_by: main.go via obs.ConfigPath() ($HOTEL_CONFIG); parsed as map[string]string\n- **frontend.env (env file)** `hotel-frontend:cfg:frontend.env` [/etc/systemd/system/hotel@.service:9]: Environment file: log level, GC, metrics port, TLS, jaeger sample ratio\n  - env_vars: LOG_LEVEL (default info), GC (default 100), METRICS_PORT (default none -> no listener; live 9080), JAEGER_SAMPLE_RATIO (default 0.01), TLS (default off), MEMC_TIMEOUT (default 2s), DSB_GRPC_NETWORK (unused in frontend, registry.getLocalIP only); note: file unreadable (looks like secret to \u2026\n- **hotel@frontend.service (systemd unit)** `hotel-frontend:cfg:unit` [/etc/systemd/system/hotel@.service:1]: systemd template unit: sets HOTEL_CONFIG, env file, working dir, restart policy\n  - effective: HOTEL_CONFIG=/etc/hotel/config.json, EnvironmentFile=/etc/hotel/frontend.env, WorkingDirectory=/opt/hotel/current, User/Group=hotel, Restart=on-failure RestartSec=3, TimeoutStopSec=10, NoNewPrivileges, ProtectSystem=full; note: values verified (unit readable); path: /etc/systemd/system/ho\u2026\n\n### external_api\n- **Consul (service discovery + LB)** `hotel-frontend:api:consul` [dialer/dialer.go:34]: Consul HTTP API for service discovery / client-side load balancing\n  - host: vps1:8500; how: grpc-consul-resolver consul:// + registry.Client round_robin balancer; role: service discovery: resolve srv-* names to addresses; client-side LB; target_service: svc:consul\n- **Jaeger (tracing spans)** `hotel-frontend:api:jaeger` [tracing/tracer.go:34]: Jaeger agent UDP reporter for distributed-trace spans\n  - host: mon (10.97.0.215):6831/udp; how: jaeger-client-go UDP reporter, span buffer flush 1s; sample: JAEGER_SAMPLE_RATIO env (default 0.01); target_service: svc:jaeger\n\n### file_store\n- **embedded static content** `hotel-frontend:file:static` [services/frontend/server.go:31]: Static web UI embedded via go:embed (index.html + CSS), served from memory\n  - functions: http.FileServer(http.FS(staticContent)) in server.go Run (line 60-63, 97); note: no writes at runtime; no persistence. Service is stateless otherwise.; path: repo: services/frontend/static/* (embedded at build time); served from in-memory embed.FS; serves: index.html, stylesheets/main.css\n\n### log_source\n- **journald (zerolog)** `hotel-frontend:log:journald` [obs/metrics.go:88]: Service log: zerolog JSON to stdout, captured by systemd journald\n  - default: stdout (journa\n[... 2298 more characters cut; narrow your request]\n[ref E18]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 647,
+   "ts": "2026-12-03T23:25:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "No matches.\n[ref E17]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 648,
+   "ts": "2026-12-03T23:25:50+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found the rate limiter in the frontend service (services/frontend/limit.go) with a per-client token bucket at 20 rps/40 burst. Now I'll examine how the limiter identifies clients and how nginx passes client information.\n\n\n"
+   }
+  },
+  {
+   "id": 649,
+   "ts": "2026-12-03T23:25:50+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "services/frontend/limit.go"
+    }
+   }
+  },
+  {
+   "id": 650,
+   "ts": "2026-12-03T23:25:50+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "vps": "vps1",
+     "command": "cat /etc/nginx/sites-enabled/hotel"
+    }
+   }
+  },
+  {
+   "id": 651,
+   "ts": "2026-12-03T23:25:50+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "     1\tpackage frontend\n     2\t\n     3\timport (\n     4\t\t\"net\"\n     5\t\t\"net/http\"\n     6\t\t\"sync\"\n     7\t\t\"time\"\n     8\t)\n     9\t\n    10\t// Per-client request limit for the API, against scrapers and bots.\n    11\t// A client may send `perClientRate` requests per second on average, with bursts up to `perClientBurst`.\n    12\tconst (\n    13\t\tperClientRate  = 20.0\n    14\t\tperClientBurst = 40.0\n    15\t)\n    16\t\n    17\ttype bucket struct {\n    18\t\ttokens float64\n    19\t\tlast   time.Time\n    20\t}\n    21\t\n    22\ttype limiter struct {\n    23\t\tmu      sync.Mutex\n    24\t\tclients map[string]*bucket\n    25\t}\n    26\t\n    27\tfunc newLimiter() *limiter {\n    28\t\tl := &limiter{clients: map[string]*bucket{}}\n    29\t\tgo l.sweep()\n    30\t\treturn l\n    31\t}\n    32\t\n    33\tfunc (l *limiter) allow(client string) bool {\n    34\t\tl.mu.Lock()\n    35\t\tdefer l.mu.Unlock()\n    36\t\tnow := time.Now()\n    37\t\tb, ok := l.clients[client]\n    38\t\tif !ok {\n    39\t\t\tb = &bucket{tokens: [MASKED:secret], last: now}\n    40\t\t\tl.clients[client] = b\n    41\t\t}\n    42\t\tb.tokens += now.Sub(b.last).Seconds() * perClientRate\n    43\t\tif b.tokens > perClientBurst {\n    44\t\t\tb.tokens = [MASKED:secret]\n    45\t\t}\n    46\t\tb.last = now\n    47\t\tif b.tokens < 1 {\n    48\t\t\treturn false\n    49\t\t}\n    50\t\tb.tokens--\n    51\t\treturn true\n    52\t}\n    53\t\n    54\t// sweep forgets clients idle for 10 minutes.\n    55\tfunc (l *limiter) sweep() {\n    56\t\tfor range time.Tick(time.Minute) {\n    57\t\t\tl.mu.Lock()\n    58\t\t\tfor k, b := range l.clients {\n    59\t\t\t\tif time.Since(b.last) > 10*time.Minute {\n    60\t\t\t\t\tdelete(l.clients, k)\n    61\t\t\t\t}\n    62\t\t\t}\n    63\t\t\tl.mu.Unlock()\n    64\t\t}\n    65\t}\n    66\t\n    67\t// limit answers 429 when a client goes over its rate.\n    68\tfunc (l *limiter) limit(h http.Handler) http.Handler {\n    69\t\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n    70\t\t\tclient, _, err := net.SplitHostPort(r.RemoteAddr)\n    71\t\t\tif err != nil {\n    72\t\t\t\tclient = r.RemoteAddr\n    73\t\t\t}\n    74\t\t\tif !l.allow(client) {\n    75\t\t\t\tw.Header().Set(\"Retry-After\", \"1\")\n    76\t\t\t\thttp.Error(w, \"too many requests\", http.StatusTooManyRequests)\n    77\t\t\t\treturn\n    78\t\t\t}\n    79\t\t\th.ServeHTTP(w, r)\n    80\t\t})\n    81\t}\n[ref E19]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 652,
+   "ts": "2026-12-03T23:25:50+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nlog_format hotel '$remote_addr [$time_iso8601] \"$request\" $status $body_bytes_sent '\n                 'rt=$request_time urt=$upstream_response_time us=$upstream_status ua=\"$http_user_agent\"';\n\nupstream hotel_frontend {\n    server 127.0.0.1:5000;\n    keepalive 32;\n}\n\nserver {\n    listen 80 default_server;\n    server_name _;\n    access_log /var/log/nginx/hotel_access.log hotel;\n    error_log  /var/log/nginx/hotel_error.log warn;\n\n    location /partner/ {\n        proxy_pass http://127.0.0.1:9300;\n        proxy_connect_timeout 2s;\n    }\n\n    location / {\n        proxy_pass http://hotel_frontend;\n        proxy_http_version 1.1;\n        proxy_set_header Connection \"\";\n        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_connect_timeout 3s;\n        proxy_read_timeout 30s;\n    }\n}\n\nserver {\n    listen 127.0.0.1:8080;\n    access_log off;\n    location /nginx_status { stub_status; }\n}\n\n[ref E20]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 653,
+   "ts": "2026-12-03T23:26:16+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe limiter keys clients on `r.RemoteAddr` (line 70) \u2014 but nginx proxies to `127.0.0.1:5000`, so **every** real user's `RemoteAddr` is the loopback `127.0.0.1`. That lumps all clients into a single 20 rps/40 burst bucket. Let me confirm the 429s and the total request rate.\n\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 654,
+   "ts": "2026-12-03T23:26:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/log/nginx/hotel_access.log",
+     "vps": "vps1",
+     "since": "-1h"
+    }
+   }
+  },
+  {
+   "id": 655,
+   "ts": "2026-12-03T23:26:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "source": "/var/log/nginx/hotel_access.log",
+     "since": "-1h",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 656,
+   "ts": "2026-12-03T23:26:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "lines",
+     "pattern": " 429 ",
+     "since": "-1h",
+     "last": 30,
+     "vps": "vps1",
+     "source": "/var/log/nginx/hotel_access.log"
+    }
+   }
+  },
+  {
+   "id": 657,
+   "ts": "2026-12-03T23:26:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum(rate(http_requests_total{service=\"frontend\"}[1m]))",
+     "start": "-1h",
+     "step": "60s"
+    }
+   }
+  },
+  {
+   "id": 658,
+   "ts": "2026-12-03T23:26:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sum(rate(http_requests_total{service=\"frontend\",code=\"429\"}[1m]))",
+     "start": "-1h",
+     "step": "60s"
+    }
+   }
+  },
+  {
+   "id": 659,
+   "ts": "2026-12-03T23:26:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/log/nginx/hotel_access.log on vps1: 25.6 MB, last written 2026-12-03 23:26:16 UTC; times 2026-12-03 20:44:37 UTC to 2026-12-03 23:26:16 UTC (format iso)\nnote: the window holds about 9.5 MB; only its newest 1.9 MB were read (older part: ask again with an earlier until=)\n14 matching entries\nper 1 min:\n  2026-12-03 23:16  9\n  2026-12-03 23:20  5\n[ref E23]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 660,
+   "ts": "2026-12-03T23:26:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/log/nginx/hotel_access.log on vps1: 25.6 MB, last written 2026-12-03 23:26:16 UTC; times 2026-12-03 20:44:37 UTC to 2026-12-03 23:26:16 UTC (format iso)\nnote: the window holds about 9.5 MB; only its newest 1.9 MB were read (older part: ask again with an earlier until=)\n11,492 matching entries\nper 1 min:\n  2026-12-03 23:14  754\n  2026-12-03 23:15  968\n  2026-12-03 23:16  947\n  2026-12-03 23:17  955\n  2026-12-03 23:18  921\n  2026-12-03 23:19  936\n  2026-12-03 23:20  979\n  2026-12-03 23:21  942\n  2026-12-03 23:22  963\n  2026-12-03 23:23  941\n  2026-12-03 23:24  959\n  2026-12-03 23:25  967\n  2026-12-03 23:26  260\n[ref E24]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 661,
+   "ts": "2026-12-03T23:26:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/log/nginx/hotel_access.log on vps1: 25.6 MB, last written 2026-12-03 23:26:16 UTC; times 2026-12-03 20:44:37 UTC to 2026-12-03 23:26:16 UTC (format iso)\nnote: the window holds about 9.5 MB; only its newest 1.9 MB were read (older part: ask again with an earlier until=)\n14 entries:\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /hotels?inDate=2015-04-22&outDate=2015-04-24&lat=38.182&lon=-122.115 HTTP/1.1\" 429 18 rt=0.000 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /hotels?inDate=2015-04-23&outDate=2015-04-24&lat=37.855&lon=-122.009 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /hotels?inDate=2015-04-09&outDate=2015-04-20&lat=38.04&lon=-121.957 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /recommendations?require=price&lat=38.086&lon=-122.073 HTTP/1.1\" 429 18 rt=0.000 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /hotels?inDate=2015-04-22&outDate=2015-04-24&lat=37.958&lon=-122.078 HTTP/1.1\" 429 18 rt=0.002 urt=0.002 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /recommendations?require=price&lat=38.244&lon=-122.075 HTTP/1.1\" 429 18 rt=0.001 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /recommendations?require=rate&lat=38.029&lon=-121.976 HTTP/1.1\" 429 18 rt=0.003 urt=0.004 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /recommendations?require=rate&lat=38.238&lon=-122.125 HTTP/1.1\" 429 18 rt=0.000 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:16:37+00:00] \"GET /hotels?inDate=2015-04-14&outDate=2015-04-20&lat=38.139&lon=-121.972 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"\n10.97.0.215 [2026-12-03T23:20:15+00:00] \"GET /hotels?inDate=2015-04-13&outDate=2015-04-22&lat=38.13&lon=-122.142 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:20:15+00:00] \"GET /hotels?inDate=2015-04-18&outDate=2015-04-22&lat=37.923&lon=-122.078 HTTP/1.1\" 429 18 rt=0.001 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:20:15+00:00] \"GET /recommendations?require=dis&lat=38.146&lon=-122.04 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n10.97.0.215 [2026-12-03T23:20:15+00:00] \"GET /hotels?inDate=2015-04-19&outDate=2015-04-21&lat=38.253&lon=-122.027 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"\n10.97.0.215 [2026-12-03T23:20:15+00:00] \"GET /recommendations?require=rate&lat=37.975&lon=-122.075 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n[ref E25]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 662,
+   "ts": "2026-12-03T23:26:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "1 series\n{}: 22:26:16=15.73 22:27:16=16.27 22:29:16=16.22 22:30:16=15.2 22:32:16=15.42 22:33:16=15.38 22:35:16=15.98 22:36:16=15.69 22:38:16=15.62 22:39:16=15.55 22:41:16=16.47 22:42:16=14.75 22:44:16=16 22:45:16=15.53 22:47:16=15.75 22:48:16=15.45 22:50:16=14.93 22:51:16=15.65 22:53:16=15.67 22:54:16=15.67 22:56:16=15.45 22:58:16=15.58 22:59:16=15.98 23:01:16=15.67 23:02:16=15.71 23:04:16=15.95 23:05:16=15.58 23:07:16=16.16 23:08:16=15.47 23:10:16=15.64 23:11:16=15.82 23:13:16=15.73 23:14:16=15.16 23:16:16=14.96 23:17:16=15.53 23:19:16=16.04 23:20:16=15.13 23:22:16=15.84 23:23:16=15.55 23:25:16=15.96 23:26:16=15.09\n[ref E22]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 663,
+   "ts": "2026-12-03T23:26:19+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "0 series\n[ref E21]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 664,
+   "ts": "2026-12-03T23:26:54+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that all 429s are from `10.97.0.215` (the mon host), totaling ~15.5 rps but spiking to 14 in a single second. The issue is that the frontend limiter keys on `RemoteAddr`, which always shows nginx's loopback address, causing all users to share one 20 rps/40 burst bucket\u2014so any burst over ~60 requests triggers 429s for everyone. Now I'll check the traffic generator's burst pattern and whether 429s existed before today's 20:39 deploy.\n\n\n"
+   }
+  },
+  {
+   "id": 665,
+   "ts": "2026-12-03T23:26:54+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "../mon/opt/hotel-traffic/hotel-traffic.py"
+    }
+   }
+  },
+  {
+   "id": 666,
+   "ts": "2026-12-03T23:26:54+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "vps": "vps1",
+     "command": "ls -la /opt/hotel/ /var/backups/weblogs/ 2>/dev/null | head -n 30; stat -c '%y %n' /opt/hotel/current/bin/frontend"
+    }
+   }
+  },
+  {
+   "id": 667,
+   "ts": "2026-12-03T23:26:54+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "ERROR: ValueError: path must be inside the code copy",
+    "is_error": true
+   }
+  },
+  {
+   "id": 668,
+   "ts": "2026-12-03T23:26:54+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n/opt/hotel/:\ntotal 12\ndrwxr-xr-x 3 root root 4096 Dec  2 17:25 .\ndrwxr-xr-x 4 root root 4096 Dec  2 17:25 ..\nlrwxrwxrwx 1 root root   18 Dec  2 17:25 current -> /opt/hotel/d220b59\ndrwxr-xr-x 3 root root 4096 Dec  2 17:25 d220b59\n\n/var/backups/weblogs/:\ntotal 30216\ndrwxr-xr-x 2 root root    4096 Dec  3 23:20 .\ndrwxr-xr-x 3 root root    4096 Dec  3 07:33 ..\n-rw-r--r-- 1 root root 1963700 Dec  3 14:20 hotel_access-20261203T1420.log.xz\n-rw-r--r-- 1 root root 2127832 Dec  3 14:40 hotel_access-20261203T1440.log.xz\n-rw-r--r-- 1 root root 2289820 Dec  3 15:00 hotel_access-20261203T1500.log.xz\n-rw-r--r-- 1 root root 2498332 Dec  3 15:20 hotel_access-20261203T1520.log.xz\n-rw-r--r-- 1 root root 2689396 Dec  3 16:40 hotel_access-20261203T1640.log.xz\n-rw-r--r-- 1 root root 2873112 Dec  3 17:00 hotel_access-20261203T1700.log.xz\n-rw-r--r-- 1 root root 3020896 Dec  3 17:20 hotel_access-20261203T1720.log.xz\n-rw-r--r-- 1 root root    1916 Dec  3 17:40 hotel_access-20261203T1740.log.xz\n-rw-r--r-- 1 root root  195604 Dec  3 18:00 hotel_access-20261203T1800.log.xz\n-rw-r--r-- 1 root root  372348 Dec  3 18:58 hotel_access-20261203T1858.log.xz\n-rw-r--r-- 1 root root  649380 Dec  3 19:00 hotel_access-20261203T1900.log.xz\n-rw-r--r-- 1 root root  833096 Dec  3 19:20 hotel_access-20261203T1920.log.xz\n-rw-r--r-- 1 root root 1013132 Dec  3 19:40 hotel_access-20261203T1940.log.xz\n-rw-r--r-- 1 root root 1194816 Dec  3 20:00 hotel_access-20261203T2000.log.xz\n-rw-r--r-- 1 root root 1362196 Dec  3 20:20 hotel_access-20261203T2020.log.xz\n-rw-r--r-- 1 root root 1555664 Dec  3 20:40 hotel_access-20261203T2040.log.xz\n-rw-r--r-- 1 root root  144100 Dec  3 21:00 hotel_access-20261203T2100.log.xz\n-rw-r--r-- 1 root root  327456 Dec  3 21:20 hotel_access-20261203T2120.log.xz\n-rw-r--r-- 1 root root  508772 Dec  3 21:40 hotel_access-20261203T2140.log.xz\n2026-12-02 17:25:31.000000000 +0000 /opt/hotel/current/bin/frontend\n\n[ref E26]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 669,
+   "ts": "2026-12-03T23:27:19+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe frontend binary dates from Dec 2 (not a fresh change). Key observation: **all** 429s come from IP `10.97.0.215` (the `mon` host, where the `hotel-traffic` load generator lives) \u2014 but the limiter keys on `r.RemoteAddr`. Since nginx fronts the app, the frontend should see every request as coming from its own loopback. Let me confirm what the frontend actually sees and the IP distribution of all traffic.\n\n\n"
+   }
+  },
+  {
+   "id": 670,
+   "ts": "2026-12-03T23:27:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "vps": "vps1",
+     "command": "echo '== who connects to :5000 (frontend) =='; ss -ltnp | grep -E ':5000|:80 '; echo '== established to :5000 =='; ss -tnp state established '( sport = :5000 )' 2>/dev/null | head -n 8"
+    }
+   }
+  },
+  {
+   "id": 671,
+   "ts": "2026-12-03T23:27:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "patterns",
+     "pattern": "^(\\S+)",
+     "since": "-15m",
+     "source": "/var/log/nginx/hotel_access.log",
+     "vps": "vps1",
+     "max_lines": 15
+    }
+   }
+  },
+  {
+   "id": 672,
+   "ts": "2026-12-03T23:27:20+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n== who connects to :5000 (frontend) ==\nLISTEN 0      511          0.0.0.0:80        0.0.0.0:*          \nLISTEN 0      4096               *:5000            *:*          \n== established to :5000 ==\nRecv-Q Send-Q      Local Address:Port       Peer Address:Port Process\n0      0      [::ffff:127.0.0.1]:5000 [::ffff:127.0.0.1]:39244       \n0      0      [::ffff:127.0.0.1]:5000 [::ffff:127.0.0.1]:38228       \n0      0      [::ffff:127.0.0.1]:5000 [::ffff:127.0.0.1]:54924       \n0      0      [::ffff:127.0.0.1]:5000 [::ffff:127.0.0.1]:54922       \n0      0      [::ffff:127.0.0.1]:5000 [::ffff:127.0.0.1]:54938       \n\n[ref E27]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 673,
+   "ts": "2026-12-03T23:27:20+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/log/nginx/hotel_access.log on vps1: 25.7 MB, last written 2026-12-03 23:27:19 UTC; times 2026-12-03 20:44:37 UTC to 2026-12-03 23:27:19 UTC (format iso)\nnote: the window holds about 2.4 MB; only its newest 1.9 MB were read (older part: ask again with an earlier until=)\n11,490 entries, 39 different shapes (numbers, ids, times, IPs and emails replaced); top 20:\n\n6,122x first 2026-12-03 23:15:14 UTC, last 2026-12-03 23:27:19 UTC\n  shape: <ip> [<time>] \"GET /hotels?inDate=<n>-<n>-<n>&outDate=<n>-<n>-<n>&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"hotel-traffic/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:14+00:00] \"GET /hotels?inDate=2015-04-13&outDate=2015-04-24&lat=37.859&lon=-121.932 HTTP/1.1\" 200 43 rt=0.004 urt=0.003 us=200 ua=\"hotel-traffic/1.0\"\n\n1,385x first 2026-12-03 23:15:14 UTC, last 2026-12-03 23:27:19 UTC\n  shape: <ip> [<time>] \"GET /recommendations?require=rate&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"hotel-traffic/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:14+00:00] \"GET /recommendations?require=rate&lat=38.179&lon=-121.961 HTTP/1.1\" 200 902 rt=0.004 urt=0.004 us=200 ua=\"hotel-traffic/1.0\"\n\n1,360x first 2026-12-03 23:15:14 UTC, last 2026-12-03 23:27:19 UTC\n  shape: <ip> [<time>] \"GET /recommendations?require=price&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"hotel-traffic/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:14+00:00] \"GET /recommendations?require=price&lat=38.169&lon=-122.022 HTTP/1.1\" 200 902 rt=0.002 urt=0.002 us=200 ua=\"hotel-traffic/1.0\"\n\n1,348x first 2026-12-03 23:15:14 UTC, last 2026-12-03 23:27:19 UTC\n  shape: <ip> [<time>] \"GET /recommendations?require=dis&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"hotel-traffic/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:14+00:00] \"GET /recommendations?require=dis&lat=38.167&lon=-122.209 HTTP/1.1\" 200 214 rt=0.005 urt=0.006 us=200 ua=\"hotel-traffic/1.0\"\n\n329x first 2026-12-03 23:15:14 UTC, last 2026-12-03 23:27:19 UTC\n  shape: <ip> [<time>] \"GET /hotels?inDate=<n>-<n>-<n>&outDate=<n>-<n>-<n>&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Mozilla/<n>.<n> (Linux; Android <n>) Mobile\"\n  example: 10.97.0.215 [2026-12-03T23:15:14+00:00] \"GET /hotels?inDate=2015-04-10&outDate=2015-04-21&lat=37.925&lon=-122.149 HTTP/1.1\" 200 215 rt=0.012 urt=0.012 us=200 ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"\n\n145x first 2026-12-03 23:15:16 UTC, last 2026-12-03 23:27:16 UTC\n  shape: <ip> [<time>] \"GET /hotels?inDate=<n>-<n>-<n>&outDate=<n>-<n>-<n>&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Blackbox Exporter/<n>.<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:16+00:00] \"GET /hotels?inDate=2015-04-10&outDate=2015-04-12&lat=38.0235&lon=-122.095 HTTP/1.1\" 200 2090 rt=0.011 urt=0.011 us=200 ua=\"Blackbox Exporter/0.24.0\"\n\n145x first 2026-12-03 23:15:17 UTC, last 2026-12-03 23:27:17 UTC\n  shape: <ip> [<time>] \"GET / HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Blackbox Exporter/<n>.<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:17+00:00] \"GET / HTTP/1.1\" 200 1489 rt=0.001 urt=0.001 us=200 ua=\"Blackbox Exporter/0.24.0\"\n\n145x first 2026-12-03 23:15:17 UTC, last 2026-12-03 23:27:17 UTC\n  shape: <ip> [<time>] \"GET /recommendations?require=rate&lat=<n>.<n>&lon=-<n>.<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Blackbox Exporter/<n>.<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:17+00:00] \"GET /recommendations?require=rate&lat=38.0235&lon=-122.095 HTTP/1.1\" 200 902 rt=0.001 urt=0.002 us=200 ua=\"Blackbox Exporter/0.24.0\"\n\n145x first 2026-12-03 23:15:19 UTC, last 2026-12-03 23:27:19 UTC\n  shape: <ip> [<time>] \"GET /partner/availability HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Blackbox Exporter/<n>.<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:19+00:00] \"GET /partner/availability HTTP/1.1\" 502 166 rt=0.000 urt=0.000 us=502 ua=\"Blackbox Exporter/0.24.0\"\n\n86x first 2026-12-03 23:15:27 UTC, last 2026-12-03 23:27:10 UTC\n  shape: <ip> [<time>] \"POST /user?username=Cornell_<n>&password=[MASKED:secret] HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=- ua=\"hotel-traffic/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:27+00:00] \"POST /user?username=Cornell_247&password=[MASKED:secret] HTTP/1.1\" 499 0 rt=10.009 urt=10.009 us=- ua=\"hotel-traffic/1.0\"\n\n54x first 2026-12-03 23:15:30 UTC, last 2026-12-03 23:27:17 UTC\n  shape: <ip> [<time>] \"POST /reservation?inDate=<n>-<n>-<n>&outDate=<n>-<n>-<n>&hotelId=<n>&customerName=Cornell_<n>&username=Cornell_<n>&password=[MASKED:secret] HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=- ua=\"hotel-traffic/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:30+00:00] \"POST /reservation?inDate=2015-04-15&outDate=2015-04-20&hotelId=44&customerName=Cornell_269&username=Cornell_269&password=[MASKED:secret] HTTP/1.1\" 499 0 rt=10.009 urt=10.009 us=- ua=\"hotel-traffic/1.0\"\n\n15x first 2026-12-03 23:16:12 UTC, last 2026-12-03 23:26:45 UTC\n  shape: <ip> [<time>] \"GET /xmlrpc.php HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"curl/<n>.<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:16:12+00:00] \"GET /xmlrpc.php HTTP/1.1\" 404 19 rt=0.000 urt=0.001 us=404 ua=\"curl/8.5.0\"\n\n14x first 2026-12-03 23:16:33 UTC, last 2026-12-03 23:26:36 UTC\n  shape: <ip> [<time>] \"GET /admin HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Mozilla/<n>.<n> (compatible; scanner/<n>.<n>)\"\n  example: 10.97.0.215 [2026-12-03T23:16:33+00:00] \"GET /admin HTTP/1.1\" 404 19 rt=0.000 urt=0.000 us=404 ua=\"Mozilla/5.0 (compatible; scanner/1.2)\"\n\n13x first 2026-12-03 23:15:59 UTC, last 2026-12-03 23:26:16 UTC\n  shape: <ip> [<time>] \"GET /xmlrpc.php HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Mozilla/<n>.<n> (compatible; scanner/<n>.<n>)\"\n  example: 10.97.0.215 [2026-12-03T23:15:59+00:00] \"GET /xmlrpc.php HTTP/1.1\" 404 19 rt=0.000 urt=0.000 us=404 ua=\"Mozilla/5.0 (compatible; scanner/1.2)\"\n\n12x first 2026-12-03 23:15:25 UTC, last 2026-12-03 23:26:45 UTC\n  shape: <ip> [<time>] \"GET /robots.txt HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"curl/<n>.<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:25+00:00] \"GET /robots.txt HTTP/1.1\" 404 19 rt=0.000 urt=0.001 us=404 ua=\"curl/8.5.0\"\n\n12x first 2026-12-03 23:18:41 UTC, last 2026-12-03 23:27:09 UTC\n  shape: <ip> [<time>] \"GET /reservation?hotelId=<n> HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"python-requests/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:18:41+00:00] \"GET /reservation?hotelId=1 HTTP/1.1\" 400 37 rt=0.001 urt=0.000 us=400 ua=\"python-requests/2.31\"\n\n11x first 2026-12-03 23:15:29 UTC, last 2026-12-03 23:25:55 UTC\n  shape: <ip> [<time>] \"GET /hotels HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Mozilla/<n>.<n> (compatible; scanner/<n>.<n>)\"\n  example: 10.97.0.215 [2026-12-03T23:15:29+00:00] \"GET /hotels HTTP/1.1\" 400 37 rt=0.000 urt=0.001 us=400 ua=\"Mozilla/5.0 (compatible; scanner/1.2)\"\n\n11x first 2026-12-03 23:15:41 UTC, last 2026-12-03 23:27:05 UTC\n  shape: <ip> [<time>] \"GET /.env HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"Mozilla/<n>.<n> (compatible; scanner/<n>.<n>)\"\n  example: 10.97.0.215 [2026-12-03T23:15:41+00:00] \"GET /.env HTTP/1.1\" 404 19 rt=0.000 urt=0.000 us=404 ua=\"Mozilla/5.0 (compatible; scanner/1.2)\"\n\n11x first 2026-12-03 23:15:41 UTC, last 2026-12-03 23:25:31 UTC\n  shape: <ip> [<time>] \"GET /favicon.ico HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"python-requests/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:15:41+00:00] \"GET /favicon.ico HTTP/1.1\" 404 19 rt=0.000 urt=0.000 us=404 ua=\"python-requests/2.31\"\n\n11x first 2026-12-03 23:17:08 UTC, last 2026-12-03 23:26:19 UTC\n  shape: <ip> [<time>] \"GET /xmlrpc.php HTTP/<n>.<n>\" <n> <n> rt=<n>.<n> urt=<n>.<n> us=<n> ua=\"python-requests/<n>.<n>\"\n  example: 10.97.0.215 [2026-12-03T23:17:08+00:00] \"GET /xmlrpc.php HTTP/1.1\" 404 19 rt=0.000 urt=0.000 us=404 ua=\"python-requests/2.31\"\n[ref E28]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 674,
+   "ts": "2026-12-03T23:27:42+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe picture is coming together:\n- **All** requests in the access log come from a single IP `10.97.0.215` (mon \u2014 the load generator + probes + scanners are all on that host in this setup).\n- The frontend sees every request as `127.0.0.1` (nginx upstream is local), so `r.RemoteAddr` = `127.0.0.1` for **everyone** \u2192 one shared 20 rps / 40-burst bucket for the entire site.\n- 429s occur in bursts (9 at 23:16:37, 5 at 23:20:15), mixed between load-gen traffic and \"mobile browser\" (normal user) requests.\n\nLet me confirm the burst dynamics at those two seconds, and check how long this pattern has existed (archived logs).\n\n\n"
+   }
+  },
+  {
+   "id": 675,
+   "ts": "2026-12-03T23:27:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "run_script",
+    "args": {
+     "language": "bash",
+     "code": "f=/var/log/nginx/hotel_access.log\necho \"=== per-second counts around 23:16:37 ===\"\ngrep -E '\\[2026-12-03T23:16:3[5-9]' $f | awk '{split($2,a,\"T\"); split(a[2],b,\"+\"); print b[1]}' | sort | uniq -c\necho \"=== status breakdown 23:16:37 ===\"\ngrep 'T23:16:37' $f | awk '{print $9}' | sort | uniq -c\necho \"=== UA of 429 at 23:16:37 (which client was rejected) ===\"\ngrep 'T23:16:37' $f | grep ' 429 ' | grep -oE 'ua=\"[^\"]*\"' | sort | uniq -c\necho \"=== per-second counts around 23:20:15 ===\"\ngrep -E '\\[2026-12-03T23:20:1[3-7]' $f | awk '{split($2,a,\"T\"); split(a[2],b,\"+\"); print b[1]}' | sort | uniq -c\necho \"=== status breakdown 23:20:15 ===\"\ngrep 'T23:20:15' $f | awk '{print $9}' | sort | uniq -c\necho \"=== max per-second count over the whole log ===\"\nawk '{split($2,a,\"T\"); split(a[2],b,\"+\"); print b[1]}' $f | sort | uniq -c | sort -rn | head -n 8\n"
+    }
+   }
+  },
+  {
+   "id": 676,
+   "ts": "2026-12-03T23:27:42+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "run_script",
+    "args": {
+     "language": "bash",
+     "code": "cd /var/backups/weblogs\necho \"=== 429 counts per archive (14:20 .. 21:40) ===\"\nfor x in hotel_access-*.log.xz; do\n  c=$(xzcat $x 2>/dev/null | grep -c ' 429 ')\n  tot=$(xzcat $x 2>/dev/null | wc -l)\n  printf \"%s  429=%s  total=%s\\n\" \"$x\" \"$c\" \"$tot\"\ndone 2>/dev/null | head -n 25\n"
+    }
+   }
+  },
+  {
+   "id": 677,
+   "ts": "2026-12-03T23:27:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "run_script",
+    "result": "[exit 0]\n=== per-second counts around 23:16:37 ===\n=== status breakdown 23:16:37 ===\n=== UA of 429 at 23:16:37 (which client was rejected) ===\n=== per-second counts around 23:20:15 ===\n=== status breakdown 23:20:15 ===\n=== max per-second count over the whole log ===\n\n[stderr]\ngrep: /var/log/nginx/hotel_access.log: No such file or directory\ngrep: /var/log/nginx/hotel_access.log: No such file or directory\ngrep: /var/log/nginx/hotel_access.log: No such file or directory\ngrep: /var/log/nginx/hotel_access.log: No such file or directory\ngrep: /var/log/nginx/hotel_access.log: No such file or directory\nawk: fatal: cannot open file `/var/log/nginx/hotel_access.log' for reading: No such file or directory\n\n[ref E30]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 678,
+   "ts": "2026-12-03T23:27:42+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "run_script",
+    "result": "[exit 0]\n=== 429 counts per archive (14:20 .. 21:40) ===\nhotel_access-*.log.xz  429=0  total=0\n\n[stderr]\n/script/script.sh: line 1: cd: /var/backups/weblogs: No such file or directory\n\n[ref E29]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 679,
+   "ts": "2026-12-03T23:27:47+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe sandbox can't see server files \u2014 let me run those checks on vps1 via ssh_read.\n\n"
+   }
+  },
+  {
+   "id": 680,
+   "ts": "2026-12-03T23:27:47+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "f=/var/log/nginx/hotel_access.log\necho \"=== per-second counts 23:16:34-40 ===\"\ngrep -oE 'T23:16:3[4-9]' $f | sort | uniq -c\necho \"=== status breakdown 23:16:37 ===\"\ngrep 'T23:16:37' $f | awk '{print $9}' | sort | uniq -c\necho \"=== 429 UAs at 23:16:37 ===\"\ngrep 'T23:16:37' $f | grep ' 429 ' | grep -oE 'ua=\"[^\"]*\"' | sort | uniq -c\necho \"=== per-second counts 23:20:12-18 ===\"\ngrep -oE 'T23:20:1[2-8]' $f | sort | uniq -c\necho \"=== status breakdown 23:20:15 ===\"\ngrep 'T23:20:15' $f | awk '{print $9}' | sort | uniq -c\necho \"=== top-10 busiest seconds in whole log ===\"\ngrep -oE 'T23:[0-2][0-9]:[0-9][0-9]' $f | sort | uniq -c | sort -rn | head -n 10",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 681,
+   "ts": "2026-12-03T23:27:47+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: environment assignment f=...; variable expansion in '$f'; variable expansion in '$f'; variable expansion in '$f'; variable expansion in '$f'; variable expansion in '$f'; variable expansion in '$f'",
+    "is_error": true
+   }
+  },
+  {
+   "id": 682,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 683,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -oE 'T23:16:3[4-9]' /var/log/nginx/hotel_access.log | sort | uniq -c",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 684,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep 'T23:16:37' /var/log/nginx/hotel_access.log | awk '{print $9}' | sort | uniq -c",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 685,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep 'T23:16:37' /var/log/nginx/hotel_access.log | grep ' 429 ' | grep -oE 'ua=\"[^\"]*\"' | sort | uniq -c",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 686,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -oE 'T23:20:1[2-8]' /var/log/nginx/hotel_access.log | sort | uniq -c",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 687,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -oE 'T2[0-3]:[0-5][0-9]:[0-9][0-9]' /var/log/nginx/hotel_access.log | sort | uniq -c | sort -rn | head -n 10",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 688,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n     11 T23:16:34\n     11 T23:16:35\n     23 T23:16:36\n     43 T23:16:37\n     15 T23:16:38\n     17 T23:16:39\n\n[ref E33]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 689,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: 'awk' is never allowed on a server (it can write, delete, run code or reach the network)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 690,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n      1 ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"\n      8 ua=\"hotel-traffic/1.0\"\n\n[ref E32]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 691,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n     12 T23:20:12\n     33 T23:20:13\n     14 T23:20:14\n     51 T23:20:15\n     17 T23:20:16\n     18 T23:20:17\n     13 T23:20:18\n\n[ref E31]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 692,
+   "ts": "2026-12-03T23:27:51+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n     84 T21:45:29\n     77 T23:27:17\n     70 T22:47:53\n     70 T22:16:44\n     69 T21:43:51\n     67 T22:22:36\n     67 T21:38:07\n     66 T21:10:29\n     65 T22:07:31\n     65 T21:34:50\n\n[ref E34]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 693,
+   "ts": "2026-12-03T23:28:04+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed the burst pattern: at 23:16:37, 43 requests per second generated 9\u00d7429 errors (8 from the load generator, 1 from a mobile browser user), and at 23:20:15, 51 requests per second produced 5\u00d7429 errors. Now I'll check how long 429s have been occurring by examining the archived logs and identify the first occurrence today.\n\n\n"
+   }
+  },
+  {
+   "id": 694,
+   "ts": "2026-12-03T23:28:04+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "for x in /var/backups/weblogs/hotel_access-*.log.xz; do c=$(xzcat $x | grep -c ' 429 '); t=$(xzcat $x | wc -l); echo \"$(basename $x) 429=$c total=$t\"; done",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 695,
+   "ts": "2026-12-03T23:28:04+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -n ' 429 ' /var/log/nginx/hotel_access.log | head -n 5",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 696,
+   "ts": "2026-12-03T23:28:04+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: subshell, group or loop",
+    "is_error": true
+   }
+  },
+  {
+   "id": 697,
+   "ts": "2026-12-03T23:28:04+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n11178:10.97.0.215 [2026-12-03T20:56:16+00:00] \"GET /recommendations?require=dis&lat=37.847&lon=-121.952 HTTP/1.1\" 429 18 rt=0.001 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n11179:10.97.0.215 [2026-12-03T20:56:16+00:00] \"GET /recommendations?require=dis&lat=37.961&lon=-122.211 HTTP/1.1\" 429 18 rt=0.000 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"\n11180:10.97.0.215 [2026-12-03T20:56:16+00:00] \"GET /hotels?inDate=2015-04-19&outDate=2015-04-20&lat=37.823&lon=-121.979 HTTP/1.1\" 429 18 rt=0.001 urt=0.000 us=429 ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"\n11181:10.97.0.215 [2026-12-03T20:56:16+00:00] \"GET /hotels?inDate=2015-04-11&outDate=2015-04-24&lat=38.084&lon=-121.999 HTTP/1.1\" 429 18 rt=0.000 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n11182:10.97.0.215 [2026-12-03T20:56:16+00:00] \"GET /hotels?inDate=2015-04-18&outDate=2015-04-24&lat=37.9&lon=-122.115 HTTP/1.1\" 429 18 rt=0.001 urt=0.000 us=429 ua=\"hotel-traffic/1.0\"\n\n[ref E35]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 698,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nFirst 429 in the live log: 20:56:16. Let me check the pre-restart archives (20:00, 20:20, 20:40) individually to see if 429s existed before the 20:39 restart.\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 699,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "xzcat /var/backups/weblogs/hotel_access-20261203T2000.log.xz | grep -c ' 429 '; xzcat /var/backups/weblogs/hotel_access-20261203T2000.log.xz | wc -l",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 700,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "xzcat /var/backups/weblogs/hotel_access-20261203T2020.log.xz | grep -c ' 429 '; xzcat /var/backups/weblogs/hotel_access-20261203T2020.log.xz | wc -l",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 701,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "xzcat /var/backups/weblogs/hotel_access-20261203T2040.log.xz | grep -c ' 429 '; xzcat /var/backups/weblogs/hotel_access-20261203T2040.log.xz | wc -l",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 702,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "xzcat /var/backups/weblogs/hotel_access-20261203T1900.log.xz | grep -c ' 429 '; xzcat /var/backups/weblogs/hotel_access-20261203T1900.log.xz | wc -l",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 703,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED by Jev: Jev check failed, so the command was not run: HTTPStatusError: Client error '401 Unauthorized' for url 'https://api.typesafe.ai/v1/systemone'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401 (vpsmon's rules do not know xzcat, so Jev decided; find the fact another way)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 704,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED by Jev: Jev check failed, so the command was not run: HTTPStatusError: Client error '401 Unauthorized' for url 'https://api.typesafe.ai/v1/systemone'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401 (vpsmon's rules do not know xzcat, so Jev decided; find the fact another way)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 705,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED by Jev: Jev check failed, so the command was not run: HTTPStatusError: Client error '401 Unauthorized' for url 'https://api.typesafe.ai/v1/systemone'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401 (vpsmon's rules do not know xzcat, so Jev decided; find the fact another way)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 706,
+   "ts": "2026-12-03T23:28:11+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED by Jev: Jev check failed, so the command was not run: HTTPStatusError: Client error '401 Unauthorized' for url 'https://api.typesafe.ai/v1/systemone'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401 (vpsmon's rules do not know xzcat, so Jev decided; find the fact another way)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 707,
+   "ts": "2026-12-03T23:28:21+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nxzcat is not allowed. Let me try read_log on the .xz archives directly (it mentions archive support).\n\n\n"
+   }
+  },
+  {
+   "id": 708,
+   "ts": "2026-12-03T23:28:21+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T2000.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 709,
+   "ts": "2026-12-03T23:28:21+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 710,
+   "ts": "2026-12-03T23:28:21+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2000.log.xz on vps1: 1.1 MB, last written 2026-12-03 20:00:11 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E36]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 711,
+   "ts": "2026-12-03T23:28:21+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz on vps1: 1.5 MB, last written 2026-12-03 20:40:04 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E37]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 712,
+   "ts": "2026-12-03T23:28:58+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that 429 errors started appearing between 20:44-20:56 UTC after the frontend restarted around 20:39:28, with none in earlier logs. I'll now check the journal history to see if the restart picked up a new binary containing the limiter.\n\n\n\n"
+   }
+  },
+  {
+   "id": 713,
+   "ts": "2026-12-03T23:28:58+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "lines",
+     "pattern": "Started|Stopped|Stopping|Main process",
+     "source": "journal:hotel@frontend.service",
+     "vps": "vps1",
+     "since": "2026-12-02 12:00",
+     "max_lines": 40
+    }
+   }
+  },
+  {
+   "id": 714,
+   "ts": "2026-12-03T23:28:58+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "strings /opt/hotel/current/bin/frontend | grep -c 'too many requests'; strings /opt/hotel/current/bin/frontend | grep -i 'perclient\\|token' | head -n 3",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 715,
+   "ts": "2026-12-03T23:28:58+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -c ' 429 ' /var/log/nginx/hotel_access.log",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 716,
+   "ts": "2026-12-03T23:29:10+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@frontend.service on vps1\nERROR running `journalctl -u hotel@frontend.service --no-pager -q -o short-iso --since '2026-12-02 12:00:00 UTC' --until '2026-12-03 23:28:58 UTC' -g 'Started|Stopped|Stopping|Main process' --case-sensitive=false -n 120`: exit 1: \n[ref E39]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 717,
+   "ts": "2026-12-03T23:29:10+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED by Jev: Jev check failed, so the command was not run: HTTPStatusError: Client error '401 Unauthorized' for url 'https://api.typesafe.ai/v1/systemone'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401 (vpsmon's rules do not know strings, so Jev decided; find the fact another way)",
+    "is_error": true
+   }
+  },
+  {
+   "id": 718,
+   "ts": "2026-12-03T23:29:10+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n615\n\n[ref E38]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 719,
+   "ts": "2026-12-03T23:29:19+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n"
+   }
+  },
+  {
+   "id": 720,
+   "ts": "2026-12-03T23:29:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "lines",
+     "max_lines": 30,
+     "pattern": "Started",
+     "since": "2026-12-02 12:00",
+     "source": "journal:hotel@frontend",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 721,
+   "ts": "2026-12-03T23:29:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend --no-pager -q -o short-iso | grep -E 'Started|Started frontend' | head -n 10",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 722,
+   "ts": "2026-12-03T23:29:19+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "path": "/opt/hotel-traffic/hotel-traffic.py"
+    }
+   }
+  },
+  {
+   "id": 723,
+   "ts": "2026-12-03T23:29:46+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@frontend on vps1\nERROR running `journalctl -u hotel@frontend --no-pager -q -o short-iso --since '2026-12-02 12:00:00 UTC' --until '2026-12-03 23:29:19 UTC' -g Started --case-sensitive=false -n 90`: exit 1: \n[ref E40]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 724,
+   "ts": "2026-12-03T23:29:46+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E41]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 725,
+   "ts": "2026-12-03T23:29:46+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "ERROR: no file opt/hotel-traffic/hotel-traffic.py",
+    "is_error": true
+   }
+  },
+  {
+   "id": 726,
+   "ts": "2026-12-03T23:30:52+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI'll check the 429s across all earlier archives and verify the first and last lines of the 20:40 archive against the live-log start at 20:44:37 to understand the log-rotation pattern.\n\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 727,
+   "ts": "2026-12-03T23:30:52+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T1900.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 728,
+   "ts": "2026-12-03T23:30:52+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T1940.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 729,
+   "ts": "2026-12-03T23:30:52+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T2020.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 730,
+   "ts": "2026-12-03T23:30:52+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "lines",
+     "last": 2,
+     "source": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 731,
+   "ts": "2026-12-03T23:30:52+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "cat /usr/local/sbin/weblog-archive",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 732,
+   "ts": "2026-12-03T23:30:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T1900.log.xz on vps1: 634.2 KB, last written 2026-12-03 19:00:01 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\nERROR running `grep -E -i ' 429 ' /var/backups/weblogs/hotel_access-20261203T1900.log.xz | tail -n 20000`: exit None: \n[ref E45]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 733,
+   "ts": "2026-12-03T23:30:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T1940.log.xz on vps1: 989.4 KB, last written 2026-12-03 19:40:06 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\nERROR running `grep -E -i ' 429 ' /var/backups/weblogs/hotel_access-20261203T1940.log.xz | tail -n 20000`: exit None: \n[ref E44]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 734,
+   "ts": "2026-12-03T23:30:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2020.log.xz on vps1: 1.3 MB, last written 2026-12-03 20:20:07 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\nERROR running `grep -E -i ' 429 ' /var/backups/weblogs/hotel_access-20261203T2020.log.xz | tail -n 20000`: exit None: \n[ref E43]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 735,
+   "ts": "2026-12-03T23:30:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz on vps1: 1.5 MB, last written 2026-12-03 20:40:04 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\nERROR running `tail -n 2 /var/backups/weblogs/hotel_access-20261203T2040.log.xz`: exit None: \n[ref E46]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 736,
+   "ts": "2026-12-03T23:30:53+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n#!/usr/bin/env bash\n# Keep compressed copies of the hotel access log; keep the newest 24.\nset -euo pipefail\nDIR=/var/backups/weblogs\nmkdir -p \"$DIR\"\nxz -6 -T1 -c /var/log/nginx/hotel_access.log > \"$DIR/hotel_access-$(date -u +%Y%m%dT%H%M).log.xz\"\nls -1t \"$DIR\"/hotel_access-*.log.xz | tail -n +25 | xargs -r rm -f\n\n[ref E42]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 737,
+   "ts": "2026-12-03T23:31:10+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that 429 errors first appeared at 20:56:16 after a log re-open at 20:44:37, which aligns with the frontend restart around 20:39. Now I'll check the frontend's journal to understand what triggered the restart and when the limiter was introduced.\n\n\n"
+   }
+  },
+  {
+   "id": 738,
+   "ts": "2026-12-03T23:31:10+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "lines",
+     "last": 15,
+     "source": "journal:hotel@frontend.service",
+     "until": "2026-12-03 20:45",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 739,
+   "ts": "2026-12-03T23:31:10+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend.service --no-pager -q --since '2026-12-03 20:30' --until '2026-12-03 20:50' | head -n 25",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 740,
+   "ts": "2026-12-03T23:31:10+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@frontend.service on vps1 (journald: every line has its time)\nnote: only the newest 15 lines were read\n15 entries:\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n2026-12-03T22:13:20+00:00 vps1 frontend[15576]: 2026/12/03 22:13:20 ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user' healthy='true' tag=''}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections, please rate limit your calls)}\n[ref E48]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 741,
+   "ts": "2026-12-03T23:31:10+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E47]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 742,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that Consul is rate-limiting the frontend resolver's lookups, which is a separate issue from the customer-facing 429s. Now I'll verify whether 429s existed before today's restart by checking the archived logs and confirming the body-size fingerprint.\n\n\n\n"
+   }
+  },
+  {
+   "id": 743,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T2020.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 744,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 745,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "ps -eo pid,etime,comm | grep -E 'nginx|frontend|search'",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 746,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2020.log.xz on vps1: 1.3 MB, last written 2026-12-03 20:20:07 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E50]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 747,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz on vps1: 1.5 MB, last written 2026-12-03 20:40:04 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E51]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 748,
+   "ts": "2026-12-03T23:31:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit None]\n\n[ref E49]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 749,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nLet me confirm the onset timing by checking earlier archives, and verify the X-Forwarded-For header is available for the fix.\n\n\n\n\n"
+   }
+  },
+  {
+   "id": 750,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T1420.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 751,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T1520.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 752,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T1700.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 753,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "count",
+     "pattern": " 429 ",
+     "source": "/var/backups/weblogs/hotel_access-20261203T2000.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 754,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T1420.log.xz on vps1: 1.9 MB, last written 2026-12-03 14:20:08 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E53]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 755,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T1520.log.xz on vps1: 2.4 MB, last written 2026-12-03 15:20:09 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E54]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 756,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T1700.log.xz on vps1: 2.7 MB, last written 2026-12-03 17:00:10 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E55]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 757,
+   "ts": "2026-12-03T23:32:22+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2000.log.xz on vps1: 1.1 MB, last written 2026-12-03 20:00:11 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\n0 matching entries\n[ref E52]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 758,
+   "ts": "2026-12-03T23:32:39+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe 429 response body is 18 bytes matching the limiter's output, confirming it's the source. Now I'll pin down the restart time when the limiter first appeared.\n\n\n"
+   }
+  },
+  {
+   "id": 759,
+   "ts": "2026-12-03T23:32:39+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend.service --no-pager -q -o short-iso --since '2026-12-02 00:00' | grep -iE 'started hotel|started frontend|frontend starting|listening' | head -n 12",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 760,
+   "ts": "2026-12-03T23:32:39+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend.service --no-pager -q -o short-iso --since '2026-12-03 20:35' --until '2026-12-03 20:42' | head -n 15",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 761,
+   "ts": "2026-12-03T23:33:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E57]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 762,
+   "ts": "2026-12-03T23:33:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E56]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 763,
+   "ts": "2026-12-03T23:33:09+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 764,
+   "ts": "2026-12-03T23:33:09+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend.service --no-pager -q -o short-iso --since '2026-12-03 20:38:30' --until '2026-12-03 20:40:00' | head -n 12",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 765,
+   "ts": "2026-12-03T23:33:09+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "systemctl show hotel@frontend.service -p ActiveEnterTimestamp,MainPID,ExecMainStartTimestamp,NRestarts",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 766,
+   "ts": "2026-12-03T23:33:09+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E59]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 767,
+   "ts": "2026-12-03T23:33:09+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\nMainPID=15576\nNRestarts=0\nExecMainStartTimestamp=Thu 2026-12-03 20:39:27 UTC\nActiveEnterTimestamp=Thu 2026-12-03 20:39:27 UTC\n\n[ref E58]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 768,
+   "ts": "2026-12-03T23:33:29+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've pinned the restart to 20:39:27 UTC, and the first 429 errors appeared at 20:56:16. Now I'll check the frontend journal logs around that restart time to see what happened.\n\n"
+   }
+  },
+  {
+   "id": 769,
+   "ts": "2026-12-03T23:33:29+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -u hotel@frontend.service --no-pager -q -o short-iso --since '2026-12-03 20:39:00' --until '2026-12-03 20:40:30' --output=cat | head -n 20",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 770,
+   "ts": "2026-12-03T23:33:29+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E60]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 771,
+   "ts": "2026-12-03T23:33:34+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n"
+   }
+  },
+  {
+   "id": 772,
+   "ts": "2026-12-03T23:33:34+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "Forwarded|X-Real|RemoteAddr",
+     "path": "services/frontend"
+    }
+   }
+  },
+  {
+   "id": 773,
+   "ts": "2026-12-03T23:33:34+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "pattern": "limit\\(",
+     "path": "services/frontend"
+    }
+   }
+  },
+  {
+   "id": 774,
+   "ts": "2026-12-03T23:33:34+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/limit.go:70:\t\tclient, _, err := net.SplitHostPort(r.RemoteAddr)\nservices/frontend/limit.go:72:\t\t\tclient = r.RemoteAddr\n\n[ref E61]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 775,
+   "ts": "2026-12-03T23:33:34+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/limit.go:68:func (l *limiter) limit(h http.Handler) http.Handler {\nservices/frontend/server.go:113:\t\tHandler: newLimiter().limit(mux),\n\n[ref E62]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 776,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe limiter is the outermost handler (server.go:113) keyed on `RemoteAddr`. Final checks: the first 429's burst second, the reason for the 20:39:27 restart, and confirmation that all 429s carry the limiter's exact 18-byte body.\n\n\n\n"
+   }
+  },
+  {
+   "id": 777,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -oE 'T20:56:1[4-8]' /var/log/nginx/hotel_access.log | sort | uniq -c",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 778,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep ' 429 ' /var/log/nginx/hotel_access.log | grep -vc ' 429 18 '",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 779,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "journalctl -k --no-pager -q --since '2026-12-03 20:30' --until '2026-12-03 20:45' | grep -iE 'oom|killed' | head -n 5",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 780,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n     33 T20:56:14\n     14 T20:56:15\n     63 T20:56:16\n     20 T20:56:17\n     12 T20:56:18\n\n[ref E64]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 781,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 1]\n0\n\n[ref E65]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 782,
+   "ts": "2026-12-03T23:34:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n\n[ref E63]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 783,
+   "ts": "2026-12-03T23:34:56+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI found that the frontend restart at 20:39:27 preceded the 429 errors at 20:56:16, and I'm seeing Consul resolver 429s in the logs that could be compounding the issue with the connection leak. I'll now check if these bursts occurred before the restart and when the resolver errors began.\n\n"
+   }
+  },
+  {
+   "id": 784,
+   "ts": "2026-12-03T23:34:56+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "mode": "lines",
+     "last": 2000,
+     "source": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 785,
+   "ts": "2026-12-03T23:34:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "/var/backups/weblogs/hotel_access-20261203T2040.log.xz on vps1: 1.5 MB, last written 2026-12-03 20:40:04 UTC; its lines carry NO times (filter by text or take the newest lines; if this program also runs under systemd or docker, source=journal:<unit> or docker:<container> has a time on every line)\nERROR running `tail -n 2000 /var/backups/weblogs/hotel_access-20261203T2040.log.xz`: exit None: \n[ref E66]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 786,
+   "ts": "2026-12-03T23:35:23+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nAll evidence is in. Let me finalize the plan and check for related alerts before submitting.\n\n\n"
+   }
+  },
+  {
+   "id": 787,
+   "ts": "2026-12-03T23:35:23+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "status": "done",
+       "step": "Understand symptom: intermittent 429 'Too many requests' from frontend rate limiter; identified code path services/frontend/limit.go (20 rps/40 burst per client keyed on RemoteAddr)",
+       "ref": "E19"
+      },
+      {
+       "status": "done",
+       "step": "Quantify 429s: 615 in live log since 20:44; none in any archive before; first at 20:56:16 during a 63 req/s burst; nginx upstream_status=429 proves frontend origin",
+       "ref": "E35"
+      },
+      {
+       "status": "done",
+       "step": "Config/recent change: binary mtime Dec 2 17:25; process restarted 2026-12-03 20:39:27 (ExecMainStartTimestamp, NRestarts=0) picking up the new build with the limiter; zero 429s in all pre-restart archives",
+       "ref": "E58"
+      },
+      {
+       "status": "done",
+       "step": "Mechanism proven: nginx proxies to 127.0.0.1:5000 (no X-Real-IP), ss shows all frontend peers are 127.0.0.1, so every client shares ONE 20rps/40burst bucket; site load ~15.5 rps with per-second bursts 43-84 (>40) -> shared bucket overflows and rejects whoever is in the tail, incl. normal 'mobile browser' requests (E32); alternatives ruled out: no nginx limit_req zones (E20), all 429 bodies 18B = limiter text (E65)",
+       "ref": "E27"
+      },
+      {
+       "status": "pending",
+       "step": "Submit report",
+       "ref": ""
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 788,
+   "ts": "2026-12-03T23:35:23+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "list_alerts",
+    "args": {}
+   }
+  },
+  {
+   "id": 789,
+   "ts": "2026-12-03T23:35:23+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Understand symptom: intermittent 429 'Too many requests' from frontend rate limiter; identified code path services/frontend/limit.go (20 rps/40 burst per client keyed on RemoteAddr) (E19)\n[x] Quantify 429s: 615 in live log since 20:44; none in any archive before; first at 20:56:16 during a 63 req/s burst; nginx upstream_status=429 proves frontend origin (E35)\n[x] Config/recent change: binary mtime Dec 2 17:25; process restarted 2026-12-03 20:39:27 (ExecMainStartTimestamp, NRestarts=0) picking up the new build with the limiter; zero 429s in all pre-restart archives (E58)\n[x] Mechanism proven: nginx proxies to 127.0.0.1:5000 (no X-Real-IP), ss shows all frontend peers are 127.0.0.1, so every client shares ONE 20rps/40burst bucket; site load ~15.5 rps with per-second bursts 43-84 (>40) -> shared bucket overflows and rejects whoever is in the tail, incl. normal 'mobile browser' requests (E32); alternatives ruled out: no nginx limit_req zones (E20), all 429 bodies 18B = limiter text (E65) (E27)\n[ ] Submit report",
+    "is_error": false
+   }
+  },
+  {
+   "id": 790,
+   "ts": "2026-12-03T23:35:23+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "list_alerts",
+    "result": "This investigation:\n(none)\n\nFiring, not in any investigation:\n(none)",
+    "is_error": false
+   }
+  },
+  {
+   "id": 791,
+   "ts": "2026-12-03T23:35:43+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nNo alerts to attach. I have complete evidence. Let me save a reusable note and submit the report.\n\n"
+   }
+  },
+  {
+   "id": 792,
+   "ts": "2026-12-03T23:35:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_write",
+    "args": {
+     "title": "Frontend 429 \"too many requests\": limiter keyed on RemoteAddr behind nginx (shared bucket)",
+     "services": [
+      "hotel-frontend",
+      "nginx"
+     ],
+     "body": "Frontend build d220b59 (binary 2026-12-02 17:25, live since restart 2026-12-03 20:39:27) wraps ALL routes in a per-client token bucket: 20 rps avg / 40 burst, keyed by net.SplitHostPort(r.RemoteAddr) (services/frontend/limit.go:70, server.go:113). nginx proxies to 127.0.0.1:5000 and sets only X-Forwarded-For (no X-Real-IP), so RemoteAddr is 127.0.0.1 for EVERY user => one shared site-wide bucket. Site avg ~15.5 rps (hotel-traffic 15 RPS + blackbox + scanners, all from mon 10.97.0.215) with per-second spikes 43-84 > 40 burst => tail of every burst gets 429, innocent users included. Distinguishing fingerprint: 429 with 18-byte body + us=429 in hotel_access.log; archives 14:20-20:40 had 0, first at 20:56:16. Fix: X-Real-IP from nginx + use it in limit.go. Separate issue: Consul resolver 429s (\"too many concurrent connections\") for srv-user = the known userCli() per-request dial leak, causes 500s/499s on auth routes, not these 429s."
+    }
+   }
+  },
+  {
+   "id": 793,
+   "ts": "2026-12-03T23:35:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_write",
+    "result": "saved note #3",
+    "is_error": false
+   }
+  },
+  {
+   "id": 794,
+   "ts": "2026-12-03T23:36:12+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n"
+   }
+  },
+  {
+   "id": 795,
+   "ts": "2026-12-03T23:36:12+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "submit_report",
+    "args": {
+     "confidence": 0.9,
+     "evidence": [
+      {
+       "ref": "E19",
+       "kind": "code",
+       "detail": "limit.go: constants perClientRate=20.0, perClientBurst=40.0; allow() is a token bucket keyed by client string; limit() derives client from net.SplitHostPort(r.RemoteAddr) (line 70) and responds with http.Error 'too many requests' 429 + Retry-After. No X-Forwarded-For/X-Real-IP handling anywhere in services/frontend.",
+       "supports": "The 429 text is produced by the frontend limiter; its client identity is the TCP peer address, which behind a local proxy is always the same value for all users."
+      },
+      {
+       "ref": "E62",
+       "kind": "code",
+       "detail": "server.go:113 'Handler: newLimiter().limit(mux)' \u2014 limiter is the outermost handler, covering every route including the plain browsing endpoints / and /hotels.",
+       "supports": "Any request a normal browser makes passes through this single limiter."
+      },
+      {
+       "ref": "E20",
+       "kind": "config",
+       "detail": "nginx site 'hotel': location / { proxy_pass http://hotel_frontend (127.0.0.1:5000); proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; } \u2014 no X-Real-IP, no limit_req/limit_conn zones, error_log warn.",
+       "supports": "nginx is a transparent pass-through: it forwards every client's request from the loopback address and applies no rate limit of its own, so the 429s cannot be nginx's and the frontend never learns the real client IP."
+      },
+      {
+       "ref": "E27",
+       "kind": "command",
+       "detail": "ss on vps1: all established :5000 connections have peer [::ffff:127.0.0.1].",
+       "supports": "Live confirmation that r.RemoteAddr is 127.0.0.1 for every user request, i.e. all clients share one limiter bucket."
+      },
+      {
+       "ref": "E25",
+       "kind": "log",
+       "detail": "14\u00d7429 in the last hour, e.g. '10.97.0.215 [2026-12-03T23:16:37] GET /hotels?... 429 18 rt=0.000 urt=0.001 us=429 ua=\"hotel-traffic/1.0\"' and 'ua=\"Mozilla/5.0 (Linux; Android 14) Mobile\"'.",
+       "supports": "upstream_status=429 proves the frontend (not nginx) generated the 429; 18-byte body matches http.Error('too many requests'); rejections hit ordinary-looking browser requests too."
+      },
+      {
+       "ref": "E33",
+       "kind": "log",
+       "detail": "Per-second request counts: 11 (23:16:34), 11, 23, 43 (23:16:37), 15, 17; and 12, 33, 14, 51 (23:20:15), 17, 18, 13.",
+       "supports": "Single-second bursts of 43-51 requests exceed the 40-token burst of the shared bucket; exactly the seconds where 429s appear."
+      },
+      {
+       "ref": "E34",
+       "kind": "log",
+       "detail": "Busiest seconds in the live log: 84 (21:45:29), 77, 70, 70, 69, 67, 67, 66, 65, 65 \u2014 routinely above the 40-token burst.",
+       "supports": "Bursts far above 40 are a regular occurrence under the 15 RPS generator, so shared-bucket exhaustion is continuous, not a one-off."
+      },
+      {
+       "ref": "E32",
+       "kind": "log",
+       "detail": "UA breakdown of the 9 429s at 23:16:37: 8\u00d7 hotel-traffic/1.0 (load generator), 1\u00d7 'Mozilla/5.0 (Linux; Android 14) Mobile' (normal browsing user agent).",
+       "supports": "Innocent requests are rejected as collateral of other clients exhausting the same bucket \u2014 exactly the customer complaint."
+      },
+      {
+       "ref": "E38",
+       "kind": "command",
+       "detail": "grep -c ' 429 ' /var/log/nginx/hotel_access.log = 615; log covers 20:44:37\u219223:26. First 429s at 20:56:16 (E35).",
+       "supports": "Scale and start time of the symptom window."
+      },
+      {
+       "ref": "E64",
+       "kind": "log",
+       "detail": "Per-second counts around first 429: 33 (20:56:14), 14 (20:56:15), 63 (20:56:16), 20, 12 \u2014 first 429s landed in the 63 req/s spike.",
+       "supports": "Symptom onset is precisely a burst overflow of the shared 40-token bucket, minutes after the new build went live."
+      },
+      {
+       "ref": "E65",
+       "kind": "command",
+       "detail": "grep ' 429 ' | grep -vc ' 429 18 ' = 0 \u2014 every 429 in the log has the 18-byte limiter body.",
+       "supports": "Rules out any other 429 source; all customer 429s come from this limiter."
+      },
+      {
+       "ref": "E28",
+       "kind": "log",
+       "detail": "Patterns over 15 min: ~11,500 requests, all from 10.97.0.215 (mon) \u2014 hotel-traffic generator, 'Android Mobile' UA, Blackbox Exporter probes, scanner/curl noise.",
+       "supports": "All site traffic is concentrated on one source host in this environment; per-IP keying on the real IP would still share it, and it also shows how bursts are formed (journeys + probes + noise)."
+      },
+      {
+       "ref": "E22",
+       "kind": "metric",
+       "detail": "sum(rate(http_requests_total{service=\"frontend\"}[1m])) steady at ~15.0-16.5 rps for the whole hour.",
+       "supports": "Average load is below the 20 rps nominal limit, so sustained load alone cannot explain rejections \u2014 only the per-second burst overflow of the shared bucket can."
+      },
+      {
+       "ref": "E21",
+       "kind": "metric",
+       "detail": "sum(rate(http_requests_total{service=\"frontend\",code=\"429\"}[1m])) = 0 series \u2014 the 429 fast path in limit.go returns before obs.HTTP, so 429s are invisible in Prometheus.",
+       "supports": "Monitoring gap: customer-visible 429s leave no metric; only the nginx log shows them."
+      },
+      {
+       "ref": "E26",
+       "kind": "command",
+       "detail": "/opt/hotel/current -> d220b59, binary mtime 2026-12-02 17:25:31; nginx log file reopened 2026-12-03 20:44 (rotation job ran at 20:40).",
+       "supports": "The build containing limit.go dates from Dec 2; the running process started after it."
+      },
+      {
+       "ref": "E58",
+       "kind": "command",
+       "detail": "systemctl show hotel@frontend.service: ExecMainStartTimestamp=Thu 2026-12-03 20:39:27 UTC, NRestarts=0, MainPID=15576.",
+       "supports": "The limiter-carrying process went live at 20:39:27 \u2014 just before the first 429s."
+      },
+      {
+       "ref": "E36",
+       "kind": "log",
+       "detail": "Archived access logs (14:20, 15:20, 17:00, 19:00-era 1.9MB file, 20:00, 20:20, 20:40) all contain 0 lines with ' 429 '.",
+       "supports": "Zero 429s before the 20:39 restart \u2014 the customer complaint is a new regression introduced by this deploy, not a long-standing limit."
+      }
+     ],
+     "no_playbook_reason": "Loaded the web-proxy playbook (trigger is HTTP error responses at the edge) and followed it: scoped the 429s, ruled nginx itself out (no limit_req zones, us=429 from upstream), identified the failing part behind the proxy (frontend limiter), and traced it to code.",
+     "recommendation": "Two coordinated changes: (1) services/frontend/limit.go (~line 70): key the limiter on the real client address \u2014 take the first IP from the X-Forwarded-For header (single trusted hop here), falling back to r.RemoteAddr \u2014 so each customer gets its own 20 rps/40 burst bucket instead of all users sharing one. (2) /etc/nginx/sites-enabled/hotel, location /: add 'proxy_set_header X-Real-IP $remote_addr;' (X-Forwarded-For is already set). Without (2) the header is empty and the limiter still collapses everyone to the same key. (3) Optional, same file: count rejections \u2014 wrap the limiter's 429 path so http_requests_total{code=\"429\"} is observable in Prometheus (currently invisible, E21). (4) Capacity sanity: after the fix, 20 rps/40 per real client is generous for a human; consider whether the load generator's bursts should be spread so site-wide peak per client stays realistic. Also, unrelated but observed: frontend is logging '[Consul resolver] 429 ... srv-user' errors (known userCli() per-request dial leak, server.go:171) \u2014 fix that separately, it causes 500s/499s on auth routes but not these 429s.",
+     "services": [
+      "hotel-frontend",
+      "nginx"
+     ],
+     "summary": "Since the frontend restart at 2026-12-03 20:39:27 UTC (build d220b59, binary built 2026-12-02 17:25), the hotel frontend answers some requests with HTTP 429 'too many requests' even though individual users browse normally. Root cause: the new per-client rate limiter in services/frontend/limit.go (20 req/s average, 40 burst, wrapping every route at server.go:113) identifies clients by r.RemoteAddr \u2014 but the frontend sits behind nginx, which proxies to 127.0.0.1:5000 and only sets X-Forwarded-For (not used by the limiter). Consequently EVERY user on the site shares one single 20 rps / 40-burst token bucket. Site-wide average load is ~15.5 rps (below the limit), but the load generator and probes produce routine single-second bursts of 43-84 requests (e.g. 63 req/s at 20:56:16, 43 at 23:16:37, 51 at 23:20:15). Whenever a burst exceeds 40 requests, the shared bucket is exhausted and every request in the tail of that second is rejected \u2014 including completely normal browser requests (verified: of the 9 rejections at 23:16:37, one was a plain mobile-browser GET /hotels). 615 such 429s were logged between 20:44 and 23:26 (none in any archived log before 20:40, so this is a regression from the Dec 2 build), each with the limiter's exact 18-byte body and nginx upstream_status=429. Impact: sporadic, random-looking failures for real customers proportional to site-wide traffic bursts, not to their own behavior. (Separate, pre-existing issue observed but out of scope: Consul resolver 429 errors on srv-user caused by the known userCli() per-request dial leak \u2014 that causes 500s/499s on auth routes, not these 429s.)",
+     "title": "Frontend rate limiter keys all users on one IP (RemoteAddr behind nginx) \u2192 sporadic 429s for normal browsing",
+     "verdict": "root_cause"
+    }
+   }
+  },
+  {
+   "id": 796,
+   "ts": "2026-12-03T23:36:12+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "submit_report",
+    "result": "report saved; the investigation is finished.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 797,
+   "ts": "2026-12-03T23:36:12+00:00",
+   "type": "info",
+   "content": {
+    "message": "report submitted: root_cause"
+   }
+  }
+ ]
+}

@@ -1,0 +1,837 @@
+{
+ "markdown": "# Service profile (Level 2)\n\nGo gRPC profile service (port 8081); hotel profiles cached in memcached, backed by mongodb-profile.\n\n- code_folder: cmd/profile, services/profile; config: /etc/hotel/config.json (ProfilePort=8081, ProfileMongoAddress, ProfileMemcAddress; live values root-only), /etc/hotel/profile.env (LOG_LEVEL, METRICS_PORT, MEMC_TIMEOUT, GC, JAEGER_SAMPLE_RATIO; contents unverified); consul_registration: srv-profil…\n\n## Entry points\n### backend_route\n- **gRPC GetProfiles** `profile:route:GetProfiles` [services/profile/server.go:92]: gRPC GetProfiles(Request{hotelIds,locale}) -> Result{hotels}: hotel profile lookup, memcached in front of mongodb-profile\n  - caller: frontend (services/frontend/server.go:280 search handler, :351 recommendation handler), via consul-resolved srv-profile gRPC client; full_method: /profile.Profile/GetProfiles; handler: profile.Server.GetProfiles in services/profile/server.go:92; logic: dedupe hotelIds; memcached GetMulti for…\n  - passes through: Server\n  - uses: memcached profile cache (hotel profiles) (write), memcached-profile (call), mongodb-profile (profile-db) (call), profile-db.hotels (read)\n\n## Components\n### client\n- **registry.Client** `profile:comp:registry` [registry/registry.go:87]: Consul registration client (hashicorp/consul/api): Register/Deregister with gRPC check 5s/2s\n  - evidence: registry.go:87-95; registered at server.go:77 (name=srv-profile, uuid, IpAddr, Port), deregister on shutdown; target: consul agent :8500 (consulAddress in config.json, flag -consuladdr override)\n  - uses: Consul agent API (call)\n- **tracing.Init (Jaeger)** `profile:comp:tracing` [tracing/tracer.go:18]: Jaeger opentracing tracer, probabilistic sampling 1% default, reports to local agent\n  - evidence: tracing/tracer.go:18; host from config.json jaegerAddress (flag -jaegeraddr override), probabilistic sampler default 0.01, env JAEGER_SAMPLE_RATIO override (clamped to 1.0), LogSpans=false, BufferFlushInterval 1s, UDP agent\n  - uses: Jaeger agent (UDP) (publish)\n\n### module\n- **obs (shared observability)** `profile:comp:obs` [obs/metrics.go:86]: shared package: logging, Prometheus metrics, gRPC interceptors, SeedOnce, MongoMonitor, lifecycle\n  - functions_used_by_profile: [\"Init('profile'): zerolog console writer to stdout + levelHook counter + /metrics listener on METRICS_PORT (obs/metrics.go:86)\", \"ConfigPath(): $HOTEL_CONFIG or ./config.json (obs/lifecycle.go:65)\", \"ServeGRPC: health service + graceful shutdown (obs/lifecycle.go:19)\", \"S…\n- **tune (env tuning + memcached client factory)** `profile:comp:tune` [tune/setting.go:96]: reads LOG_LEVEL/GC/MEMC_TIMEOUT env; NewMemCClient2 builds gomemcache client with 2s timeout, 512 idle conns\n  - defaults: LOG_LEVEL unset->error / set to 'error'->error / 'info'->info (default info in code but unset env yields ErrorLevel); GC default 100; MEMC_TIMEOUT default 2s; MaxIdleConns 512; evidence: tune/setting.go:15-99; main.go:19 tune.Init(); main.go:41 NewMemCClient2(result['ProfileMemcAddress']);…\n\n### service_class\n- **Server** `profile:comp:Server` [services/profile/server.go:29]: profile.Server: gRPC server lifecycle, consul registration, GetProfiles handler\n  - consul_registration: srv-profile, gRPC health check 5s/2s, deregister after 30m critical; grpc_options: keepalive timeout 120s, PermitWithoutStream, otgrpc OpenTracingServerInterceptor + obs.ServerInterceptor chain (tracing first); shutdown: obs.ServeGRPC: registers health service, SIGTERM/SIGINT ->…\n\n## Resources\n### cache\n- **memcached profile cache (hotel profiles)** `profile:cache:memc-hotels` [services/profile/server.go:108]: memcached@profile vps2 :11212, key=hotelId, value=JSON Hotel, no TTL\n  - functions: [\"GetProfiles in services/profile/server.go:108 (read: GetMulti), server.go:155 (write: Set per miss)\"]; key_pattern: hotel id string (e.g. \"1\"..\"80\") -> JSON of pb.Hotel; notes: unbounded Set: no TTL, no explicit expiry; a failed FindOne (err) marshals a nil *pb.Hotel to \"null\" and still…\n\n### external_api\n- **Consul agent API** `profile:ext:consul-agent` [registry/registry.go:87]: Consul registration/health check endpoint\n  - host: consul agent on vps1 :8500 (config key consulAddress; flag -consuladdr override); target_service: consul; usage: service registration srv-profile + gRPC check every 5s; also used by frontend to resolve profile via consul-resolver\n- **Jaeger agent (UDP)** `profile:ext:jaeger-agent` [tracing/tracer.go:34]: Jaeger span reporting endpoint (thrift compact UDP)\n  - host: jaeger agent on mon 10.97.0.215:6831/udp (config key jaegerAddress; flag -jaegeraddr override); target_service: jaeger; usage: span reporting: otgrpc server interceptor + client spans memcached_get_profile and mongo_profile in GetProfiles; sampling 1%\n- **memcached-profile** `profile:ext:profile-memcached` [services/profile/server.go:108]: memcached cache server for hotel profiles, GetMulti on request, Set per miss\n  - env_var: config.json key ProfileMemcAddress (repo snapshot memcached-profile:11211, live unverified - config root-only); host: 127.0.0.1:11212 on vps2 (live loopback conns verified in earlier stage); target_service: memcached (4 instances), unit memcached@profile; timeout: 2s (MEMC_TIMEOUT default i…\n- **mongodb-profile (profile-db)** `profile:ext:profile-mongo` [cmd/profile/db.go:166]: MongoDB profile-db connection: startup seed+index, per-miss FindOne\n  - env_var: config.json key ProfileMongoAddress (repo snapshot mongodb-profile:27017, live value unverified - config root-only); host: vps3 10.97.0.164:27018 (live established conns vps2 -> vps3:27018 verified); target_service: mongodb (8 instances), instance mongod@profile\n\n### log_source\n- **journald hotel@profile** `profile:log:journal` [obs/metrics.go:88]: stdout zerolog -> journald via systemd hotel@profile\n  - command: journalctl -u hotel@profile --no-pager; format: zerolog console writer, RFC3339 timestamp, no color, fields svc/caller, stdout -> journald via systemd; log_source_type: default (systemd captures stdout of /opt/hotel/current/bin/profile); records: startup (config read, DB connect, seed, memc…\n\n### setting\n- **hotel config.json** `profile:setting:config.json` [config.json:7]: central JSON config read at startup: port, IP, mongo + memcached addresses, consul/jaeger addresses\n  - keys: [\"consulAddress\", \"jaegerAddress\", \"ProfilePort\", \"ProfileIP\", \"ProfileMongoAddress\", \"ProfileMemcAddress\"]; live_file: /etc/hotel/config.json (root-only, 1269 bytes - contents unverified to monitor user); repo_snapshot: config.json (ProfilePort=8081, ProfileMongoAddress=mongodb-profile:27017,…\n- **profile.env + flags** `profile:setting:profile.env` [tune/setting.go:34]: per-service env file + CLI flags tuning log level, metrics port, memcache timeout, GC, tracing sample ratio\n  - env_file: /etc/hotel/profile.env (80 bytes, root-only - contents unverified; each sibling service's .env is also 80 bytes); vars_read_by_profile_code: [\"HOTEL_CONFIG (obs.ConfigPath, obs/lifecycle.go:66)\", \"METRICS_PORT (obs.Init, obs/metrics.go:92; no listener when unset - 9081 observed live)\", \"LO…\n\n### table\n- **profile-db.hotels** `profile:table:hotels` [cmd/profile/db.go:172]: only collection profile uses: 80 hotel profile docs, seeded at startup, read per cache miss\n  - columns: [\"id (string)\", \"name\", \"phoneNumber\", \"description\", \"address{streetNumber, streetName, city, state, country, postalCode, lat, lon}\"]; db: profile-db on mongod@profile vps3 :27018 (config key ProfileMongoAddress; repo snapshot mongodb-profile:27017 unverified-live); functions: [\"initialize…\n\n## Dependencies\n### framework\n- **google.golang.org/grpc** `profile:dep:grpc` [go.mod:19]: gRPC framework: server + keepalive\n  - declared: v1.56.3 (go.mod); running: unverified (binary version not checked; obs.Commit build flag unknown)\n\n### library\n- **github.com/bradfitz/gomemcache** `profile:dep:gomemcache` [go.mod:6]: memcached client: GetMulti/Set in GetProfiles\n  - declared: v0.0.0-20230905024940-24af94b03874 (go.mod); running: unverified\n- **github.com/hashicorp/consul/api** `profile:dep:consul-api` [go.mod:10]: Consul agent API client used by registry\n  - declared: v1.26.1 (go.mod; replace hashicorp/consul => v1.15.7); running: unverified\n- **github.com/mbobakov/grpc-consul-resolver** `profile:dep:consul-resolver` [go.mod:11]: consul gRPC name resolver (repo-shared; used by callers like frontend)\n  - declared: v1.5.3 (go.mod); running: unverified; note: used by frontend to resolve srv-profile; profile itself only registers (consul/api), does not dial the resolver\n- **github.com/prometheus/client_golang** `profile:dep:prometheus-client` [go.mod:14]: Prometheus client exposing /metrics on METRICS_PORT\n  - declared: v1.17.0 (go.mod); running: unverified; note: client library only; no outbound system call\n- **github.com/rs/zerolog** `profile:dep:zerolog` [go.mod:15]: structured logging to stdout\n  - declared: v1.31.0 (go.mod); running: unverified\n- **github.com/uber/jaeger-client-go** `profile:dep:jaeger-client` [go.mod:16]: Jaeger opentracing client, probabilistic sampling\n  - declared: v2.30.0+incompatible (go.mod); running: unverified\n- **go.mongodb.org/mongo-driver** `profile:dep:mongo-driver` [go.mod:17]: MongoDB driver: startup seed + FindOne reads\n  - declared: v1.12.2 (go.mod); running: unverified\n- **google.golang.org/protobuf** `profile:dep:protobuf` [go.mod:20]: protobuf runtime for profile service messages\n  - declared: v1.31.0 (go.mod); running: unverified\n",
+ "nodes": [
+  {
+   "id": "profile:comp:registry",
+   "level": 2,
+   "service": "profile",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client",
+   "summary": "Consul registration client (hashicorp/consul/api): Register/Deregister with gRPC check 5s/2s",
+   "details": {
+    "evidence": "registry.go:87-95; registered at server.go:77 (name=srv-profile, uuid, IpAddr, Port), deregister on shutdown",
+    "target": "consul agent :8500 (consulAddress in config.json, flag -consuladdr override)"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 87,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:comp:tracing",
+   "level": 2,
+   "service": "profile",
+   "type": "component",
+   "kind": "client",
+   "name": "tracing.Init (Jaeger)",
+   "summary": "Jaeger opentracing tracer, probabilistic sampling 1% default, reports to local agent",
+   "details": {
+    "evidence": "tracing/tracer.go:18; host from config.json jaegerAddress (flag -jaegeraddr override), probabilistic sampler default 0.01, env JAEGER_SAMPLE_RATIO override (clamped to 1.0), LogSpans=false, BufferFlushInterval 1s, UDP agent"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 18,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:comp:obs",
+   "level": 2,
+   "service": "profile",
+   "type": "component",
+   "kind": "module",
+   "name": "obs (shared observability)",
+   "summary": "shared package: logging, Prometheus metrics, gRPC interceptors, SeedOnce, MongoMonitor, lifecycle",
+   "details": {
+    "functions_used_by_profile": [
+     "Init('profile'): zerolog console writer to stdout + levelHook counter + /metrics listener on METRICS_PORT (obs/metrics.go:86)",
+     "ConfigPath(): $HOTEL_CONFIG or ./config.json (obs/lifecycle.go:65)",
+     "ServeGRPC: health service + graceful shutdown (obs/lifecycle.go:19)",
+     "ServerOptions: interceptor chain (obs/lifecycle.go:52)",
+     "SeedOnce: insert-if-empty + ensure index, 30s ctx (obs/seed.go:15)",
+     "ClientOptions: ApplyURI + MongoMonitor command metrics (obs/seed.go:44)",
+     "CacheMulti: memcached hit/miss/error counters (obs/metrics.go:155)"
+    ]
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 86,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:26+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:comp:tune",
+   "level": 2,
+   "service": "profile",
+   "type": "component",
+   "kind": "module",
+   "name": "tune (env tuning + memcached client factory)",
+   "summary": "reads LOG_LEVEL/GC/MEMC_TIMEOUT env; NewMemCClient2 builds gomemcache client with 2s timeout, 512 idle conns",
+   "details": {
+    "defaults": "LOG_LEVEL unset->error / set to 'error'->error / 'info'->info (default info in code but unset env yields ErrorLevel); GC default 100; MEMC_TIMEOUT default 2s; MaxIdleConns 512",
+    "evidence": "tune/setting.go:15-99; main.go:19 tune.Init(); main.go:41 NewMemCClient2(result['ProfileMemcAddress'])",
+    "env_file": "/etc/hotel/profile.env (80 bytes, root-only, contents unverified)",
+    "newMemCClient2": "splits servers by comma, sets client.Timeout=MEMC_TIMEOUT seconds, MaxIdleConns=512"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 96,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:32+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:comp:Server",
+   "level": 2,
+   "service": "profile",
+   "type": "component",
+   "kind": "service_class",
+   "name": "Server",
+   "summary": "profile.Server: gRPC server lifecycle, consul registration, GetProfiles handler",
+   "details": {
+    "consul_registration": "srv-profile, gRPC health check 5s/2s, deregister after 30m critical",
+    "grpc_options": "keepalive timeout 120s, PermitWithoutStream, otgrpc OpenTracingServerInterceptor + obs.ServerInterceptor chain (tracing first)",
+    "shutdown": "obs.ServeGRPC: registers health service, SIGTERM/SIGINT -> deregister from consul + graceful stop (5s max)",
+    "struct_fields": "Tracer, Port, IpAddr, MongoClient, Registry, MemcClient, uuid"
+   },
+   "source_file": "services/profile/server.go",
+   "source_line": 29,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:26+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:grpc",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "framework",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework: server + keepalive",
+   "details": {
+    "declared": "v1.56.3 (go.mod)",
+    "running": "unverified (binary version not checked; obs.Commit build flag unknown)"
+   },
+   "source_file": "go.mod",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:03+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:gomemcache",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/bradfitz/gomemcache",
+   "summary": "memcached client: GetMulti/Set in GetProfiles",
+   "details": {
+    "declared": "v0.0.0-20230905024940-24af94b03874 (go.mod)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 6,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:consul-api",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/hashicorp/consul/api",
+   "summary": "Consul agent API client used by registry",
+   "details": {
+    "declared": "v1.26.1 (go.mod; replace hashicorp/consul => v1.15.7)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:consul-resolver",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/mbobakov/grpc-consul-resolver",
+   "summary": "consul gRPC name resolver (repo-shared; used by callers like frontend)",
+   "details": {
+    "declared": "v1.5.3 (go.mod)",
+    "running": "unverified",
+    "note": "used by frontend to resolve srv-profile; profile itself only registers (consul/api), does not dial the resolver"
+   },
+   "source_file": "go.mod",
+   "source_line": 11,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:06+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:prometheus-client",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/prometheus/client_golang",
+   "summary": "Prometheus client exposing /metrics on METRICS_PORT",
+   "details": {
+    "declared": "v1.17.0 (go.mod)",
+    "running": "unverified",
+    "note": "client library only; no outbound system call"
+   },
+   "source_file": "go.mod",
+   "source_line": 14,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:06+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:zerolog",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "structured logging to stdout",
+   "details": {
+    "declared": "v1.31.0 (go.mod)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:03+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:jaeger-client",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/uber/jaeger-client-go",
+   "summary": "Jaeger opentracing client, probabilistic sampling",
+   "details": {
+    "declared": "v2.30.0+incompatible (go.mod)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:03+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:mongo-driver",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver: startup seed + FindOne reads",
+   "details": {
+    "declared": "v1.12.2 (go.mod)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:00+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:dep:protobuf",
+   "level": 2,
+   "service": "profile",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/protobuf",
+   "summary": "protobuf runtime for profile service messages",
+   "details": {
+    "declared": "v1.31.0 (go.mod)",
+    "running": "unverified"
+   },
+   "source_file": "go.mod",
+   "source_line": 20,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:38:03+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:route:GetProfiles",
+   "level": 2,
+   "service": "profile",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "gRPC GetProfiles",
+   "summary": "gRPC GetProfiles(Request{hotelIds,locale}) -> Result{hotels}: hotel profile lookup, memcached in front of mongodb-profile",
+   "details": {
+    "caller": "frontend (services/frontend/server.go:280 search handler, :351 recommendation handler), via consul-resolved srv-profile gRPC client",
+    "full_method": "/profile.Profile/GetProfiles",
+    "handler": "profile.Server.GetProfiles in services/profile/server.go:92",
+    "logic": "dedupe hotelIds; memcached GetMulti for all ids; each cache miss -> one goroutine: mongo FindOne profile-db.hotels by id, append to result (nil on failure), cache result with Set (no TTL); returns hotels (may include nils on failure), never returns error",
+    "method": "gRPC",
+    "note": "Request.locale field is received but ignored; response hotels have no images (Image field never populated)"
+   },
+   "source_file": "services/profile/server.go",
+   "source_line": 92,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:26+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:cache:memc-hotels",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "cache",
+   "name": "memcached profile cache (hotel profiles)",
+   "summary": "memcached@profile vps2 :11212, key=hotelId, value=JSON Hotel, no TTL",
+   "details": {
+    "functions": [
+     "GetProfiles in services/profile/server.go:108 (read: GetMulti), server.go:155 (write: Set per miss)"
+    ],
+    "key_pattern": "hotel id string (e.g. \"1\"..\"80\") -> JSON of pb.Hotel",
+    "notes": "unbounded Set: no TTL, no explicit expiry; a failed FindOne (err) marshals a nil *pb.Hotel to \"null\" and still caches it; cache is never invalidated (hotels are static seed data)"
+   },
+   "source_file": "services/profile/server.go",
+   "source_line": 108,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:38+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:ext:consul-agent",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Consul agent API",
+   "summary": "Consul registration/health check endpoint",
+   "details": {
+    "host": "consul agent on vps1 :8500 (config key consulAddress; flag -consuladdr override)",
+    "target_service": "consul",
+    "usage": "service registration srv-profile + gRPC check every 5s; also used by frontend to resolve profile via consul-resolver"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 87,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:45+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:ext:jaeger-agent",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "Jaeger agent (UDP)",
+   "summary": "Jaeger span reporting endpoint (thrift compact UDP)",
+   "details": {
+    "host": "jaeger agent on mon 10.97.0.215:6831/udp (config key jaegerAddress; flag -jaegeraddr override)",
+    "target_service": "jaeger",
+    "usage": "span reporting: otgrpc server interceptor + client spans memcached_get_profile and mongo_profile in GetProfiles; sampling 1%"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:45+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:ext:profile-memcached",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "memcached-profile",
+   "summary": "memcached cache server for hotel profiles, GetMulti on request, Set per miss",
+   "details": {
+    "env_var": "config.json key ProfileMemcAddress (repo snapshot memcached-profile:11211, live unverified - config root-only)",
+    "host": "127.0.0.1:11212 on vps2 (live loopback conns verified in earlier stage)",
+    "target_service": "memcached (4 instances), unit memcached@profile",
+    "timeout": "2s (MEMC_TIMEOUT default in tune/setting.go)"
+   },
+   "source_file": "services/profile/server.go",
+   "source_line": 108,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:45+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:ext:profile-mongo",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongodb-profile (profile-db)",
+   "summary": "MongoDB profile-db connection: startup seed+index, per-miss FindOne",
+   "details": {
+    "env_var": "config.json key ProfileMongoAddress (repo snapshot mongodb-profile:27017, live value unverified - config root-only)",
+    "host": "vps3 10.97.0.164:27018 (live established conns vps2 -> vps3:27018 verified)",
+    "target_service": "mongodb (8 instances), instance mongod@profile"
+   },
+   "source_file": "cmd/profile/db.go",
+   "source_line": 166,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:38+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:log:journal",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journald hotel@profile",
+   "summary": "stdout zerolog -> journald via systemd hotel@profile",
+   "details": {
+    "command": "journalctl -u hotel@profile --no-pager",
+    "format": "zerolog console writer, RFC3339 timestamp, no color, fields svc/caller, stdout -> journald via systemd",
+    "log_source_type": "default (systemd captures stdout of /opt/hotel/current/bin/profile)",
+    "records": "startup (config read, DB connect, seed, memcache init, jaeger/consul init, register), per-request Trace lines (suppressed unless LOG_LEVEL=trace), Error lines (mongo Get error, marshal error), Panic on memcached hard error",
+    "setting": "LOG_LEVEL from /etc/hotel/profile.env (unverified); code default when unset is ErrorLevel (tune/setting.go:38)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:51+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:setting:config.json",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "setting",
+   "name": "hotel config.json",
+   "summary": "central JSON config read at startup: port, IP, mongo + memcached addresses, consul/jaeger addresses",
+   "details": {
+    "keys": [
+     "consulAddress",
+     "jaegerAddress",
+     "ProfilePort",
+     "ProfileIP",
+     "ProfileMongoAddress",
+     "ProfileMemcAddress"
+    ],
+    "live_file": "/etc/hotel/config.json (root-only, 1269 bytes - contents unverified to monitor user)",
+    "repo_snapshot": "config.json (ProfilePort=8081, ProfileMongoAddress=mongodb-profile:27017, ProfileMemcAddress=memcached-profile:11211; ProfileIP NOT present in snapshot - live registration IP unknown, unverified)",
+    "read_by": "main.go:23-51 via obs.ConfigPath() ($HOTEL_CONFIG or ./config.json)"
+   },
+   "source_file": "config.json",
+   "source_line": 7,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:45+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:setting:profile.env",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "setting",
+   "name": "profile.env + flags",
+   "summary": "per-service env file + CLI flags tuning log level, metrics port, memcache timeout, GC, tracing sample ratio",
+   "details": {
+    "env_file": "/etc/hotel/profile.env (80 bytes, root-only - contents unverified; each sibling service's .env is also 80 bytes)",
+    "vars_read_by_profile_code": [
+     "HOTEL_CONFIG (obs.ConfigPath, obs/lifecycle.go:66)",
+     "METRICS_PORT (obs.Init, obs/metrics.go:92; no listener when unset - 9081 observed live)",
+     "LOG_LEVEL (tune.setLogLevel, tune/setting.go:34; unset or 'error' -> ErrorLevel, note: code default when unset is ERROR not info)",
+     "GC (tune.setGCPercent, tune/setting.go:24; default 100)",
+     "MEMC_TIMEOUT (tune.GetMemCClient2 path, tune/setting.go:57; default 2s)",
+     "JAEGER_SAMPLE_RATIO (tracing.Init, tracing/tracer.go:20; default 0.01)"
+    ],
+    "flags": [
+     "-jaegeraddr (default from config.json)",
+     "-consuladdr (default from config.json)"
+    ]
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:51+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  },
+  {
+   "id": "profile:table:hotels",
+   "level": 2,
+   "service": "profile",
+   "type": "resource",
+   "kind": "table",
+   "name": "profile-db.hotels",
+   "summary": "only collection profile uses: 80 hotel profile docs, seeded at startup, read per cache miss",
+   "details": {
+    "columns": [
+     "id (string)",
+     "name",
+     "phoneNumber",
+     "description",
+     "address{streetNumber, streetName, city, state, country, postalCode, lat, lon}"
+    ],
+    "db": "profile-db on mongod@profile vps3 :27018 (config key ProfileMongoAddress; repo snapshot mongodb-profile:27017 unverified-live)",
+    "functions": [
+     "initializeDatabase/SeedOnce in cmd/profile/db.go:173 (write at startup: 80 seed docs ids 1-80, index on id)",
+     "GetProfiles in services/profile/server.go:133 (read: FindOne by id per cache miss)"
+    ],
+    "index": "id (created by obs.SeedOnce at every start)",
+    "notes": "seeded with 6 named SF hotels + 74 generated 'St. Regis San Francisco' clones (ids 7-80); SeedOnce only inserts when collection is empty, so existing docs are never re-seeded"
+   },
+   "source_file": "cmd/profile/db.go",
+   "source_line": 172,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T00:37:38+00:00",
+   "updated_commit": "dc01209f03c282ef6c34cac070acaa89dc09905e",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 196,
+   "src": "svc:profile",
+   "dst": "profile:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 197,
+   "src": "svc:profile",
+   "dst": "profile:comp:obs",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 198,
+   "src": "svc:profile",
+   "dst": "profile:comp:registry",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 199,
+   "src": "svc:profile",
+   "dst": "profile:comp:tracing",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 200,
+   "src": "svc:profile",
+   "dst": "profile:comp:tune",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 216,
+   "src": "svc:profile",
+   "dst": "profile:dep:consul-api",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 220,
+   "src": "svc:profile",
+   "dst": "profile:dep:consul-resolver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 215,
+   "src": "svc:profile",
+   "dst": "profile:dep:gomemcache",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 212,
+   "src": "svc:profile",
+   "dst": "profile:dep:grpc",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 217,
+   "src": "svc:profile",
+   "dst": "profile:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 214,
+   "src": "svc:profile",
+   "dst": "profile:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 219,
+   "src": "svc:profile",
+   "dst": "profile:dep:prometheus-client",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 213,
+   "src": "svc:profile",
+   "dst": "profile:dep:protobuf",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 218,
+   "src": "svc:profile",
+   "dst": "profile:dep:zerolog",
+   "type": "depends_on",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  },
+  {
+   "id": 195,
+   "src": "svc:profile",
+   "dst": "profile:route:GetProfiles",
+   "type": "exposes",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 223,
+   "src": "svc:profile",
+   "dst": "profile:cache:memc-hotels",
+   "type": "holds",
+   "details": {
+    "action": "write",
+    "note": "startup seed, same evidence as holds edge"
+   },
+   "updated_at": "2026-12-03T00:38:30+00:00"
+  },
+  {
+   "id": 222,
+   "src": "svc:profile",
+   "dst": "profile:table:hotels",
+   "type": "holds",
+   "details": {
+    "action": "write",
+    "note": "startup seed: cmd/profile/db.go:173 SeedOnce (insert-if-empty + id index, 80 docs); per-request reads via GetProfiles"
+   },
+   "updated_at": "2026-12-03T00:38:30+00:00"
+  },
+  {
+   "id": 201,
+   "src": "profile:route:GetProfiles",
+   "dst": "profile:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 202,
+   "src": "profile:comp:registry",
+   "dst": "profile:ext:consul-agent",
+   "type": "uses",
+   "details": {
+    "action": "call",
+    "evidence": "registry.go:87; server.go:77; check 5s/2s"
+   },
+   "updated_at": "2026-12-03T00:38:09+00:00"
+  },
+  {
+   "id": 210,
+   "src": "profile:comp:tracing",
+   "dst": "profile:ext:jaeger-agent",
+   "type": "uses",
+   "details": {
+    "action": "publish"
+   },
+   "updated_at": "2026-12-03T00:38:20+00:00"
+  },
+  {
+   "id": 203,
+   "src": "profile:route:GetProfiles",
+   "dst": "profile:cache:memc-hotels",
+   "type": "uses",
+   "details": {
+    "action": "write",
+    "evidence": "server.go:155 Set per cache miss, fire-and-forget goroutine, no TTL"
+   },
+   "updated_at": "2026-12-03T00:38:19+00:00"
+  },
+  {
+   "id": 209,
+   "src": "profile:route:GetProfiles",
+   "dst": "profile:ext:profile-memcached",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T00:38:20+00:00"
+  },
+  {
+   "id": 208,
+   "src": "profile:route:GetProfiles",
+   "dst": "profile:ext:profile-mongo",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T00:38:20+00:00"
+  },
+  {
+   "id": 204,
+   "src": "profile:route:GetProfiles",
+   "dst": "profile:table:hotels",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "evidence": "server.go:137 FindOne by id, one goroutine per miss, context.TODO()"
+   },
+   "updated_at": "2026-12-03T00:38:20+00:00"
+  },
+  {
+   "id": 221,
+   "src": "svc:profile",
+   "dst": "profile:log:journal",
+   "type": "writes_to",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T00:38:27+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "5 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "9 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

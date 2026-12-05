@@ -1,0 +1,563 @@
+{
+ "markdown": "# Service hotel report (Level 2)\n\noneshot report job (every 30 min) joining reservations with hotel profiles into a daily gzip CSV\n\n- code_folder: cmd/report; deploy_path: /opt/hotel/current/bin/report (systemd unit hotel-report.service, Type=oneshot, User=hotel, OOMScoreAdjust=-500, drop-in batch.conf on vps2); entry_point: no (no listener; oneshot timer job); language: Go; trigger: hotel-report.timer OnCalendar=*:05,35 Persisten…\n\n## Entry points\n### scheduled_job\n- **occupancy report run (oneshot)** `hotel-report:job:run` [cmd/report/main.go:76]: systemd timer fires hotel-report.service (Type=oneshot) every 30 min; builds one CSV.gz per day from reservations joined with hotel profiles\n  - trigger: hotel-report.timer OnCalendar=*:05,35 Persistent=true (verified active on vps2); command: /opt/hotel/current/bin/report; tasks: [\"single task: load all hotels from profile-db, stream reservation-db.reservation sorted by _id in REPORT_BATCH_SIZE batches, join in memory, write occupancy-YYYY-…\n  - passes through: CSV.gz writer (flush), profile loader, batched reservation cursor\n\n## Components\n### module\n- **CSV.gz writer (flush)** `hotel-report:comp:csv-writer` [cmd/report/main.go:113]: writes rows (gzip CSV, 8 columns) in batches to occupancy-YYYY-MM-DD.csv.gz.tmp, then atomic rename to final name\n  - columns: hotel_id, hotel_name, hotel_summary, city, customer, in_date, out_date, rooms; behavior: gzip.NewWriter + csv.NewWriter over the .tmp file; flush() called per batch and once at end (main.go:130-139,155); w.Write/w.Flush return values are IGNORED (main.go:132-134) - a write/flush error is si…\n  - uses: /var/lib/hotel-report (write)\n- **batched reservation cursor** `hotel-report:comp:reservation-cursor` [cmd/report/main.go:122]: streams reservation-db.reservation sorted by _id with BatchSize=REPORT_BATCH_SIZE; decode errors are logged and the doc skipped\n  - behavior: options.Find().SetBatchSize(batch).SetSort({_id:1}) at main.go:122; cur.Next loop main.go:140; Decode error -> log.Error 'skip reservation' + continue (main.go:142-145); cursor error at end -> log.Fatal (main.go:152)\n  - uses: reservation-db.reservation (read)\n- **obs (shared)** `hotel-report:comp:obs` [obs/metrics.go:86]: shared obs package: zerolog setup + metrics; report uses obs.Init, obs.ConfigPath, obs.ClientOptions (mongo command-latency monitor)\n  - used_from_report: [\"obs.Init(\\\"report\\\") at main.go:77 (sets svc=report logger; /metrics listener only if METRICS_PORT set - it is NOT set for this unit, so no listener)\", \"obs.ConfigPath() at main.go:80 ($HOTEL_CONFIG)\", \"obs.ClientOptions() at obs/seed.go:44 (ApplyURI + MongoMonitor command metric…\n- **profile loader** `hotel-report:comp:profile-loader` [cmd/report/main.go:100]: loads all hotels from profile-db.hotels into an in-memory map[string]profile keyed by hotel id; logs count\n  - behavior: Find({}) over all docs, Decode errors silently skip the doc (main.go:107), log.Info 'loaded N hotel profiles' at main.go:111\n  - uses: profile-db.hotels (read)\n\n## Resources\n### external_api\n- **mongod@profile (vps3:27018)** `hotel-report:api:profile-mongo` [cmd/report/main.go:95]: mongo connection for hotel profiles\n  - answers: calls; host: vps3:27018; protocol: mongo wire protocol; purpose: read profile-db.hotels (full scan, in-memory map); target_service: mongodb (x8) / mongod@profile; verified: L1 node + report connects to cfg[ReportProfileMongoAddress] main.go:95\n- **mongod@reservation (vps3:27021)** `hotel-report:api:reservation-mongo` [cmd/report/main.go:94]: mongo connection for reservations\n  - answers: calls; host: vps3:27021; protocol: mongo wire protocol; purpose: read reservation-db.reservation (full scan, batched cursor); target_service: mongodb (x8) / mongod@reservation; verified: L1 node + report connects to cfg[ReportReserveMongoAddress] main.go:94\n\n### file_store\n- **/var/lib/hotel-report** `hotel-report:fs:report-dir` [cmd/report/main.go:113]: output directory for the daily occupancy CSV.gz files\n  - file_pattern: occupancy-YYYY-MM-DD.csv.gz (UTC date), written as .tmp then renamed; re-runs same day overwrite the day's file; ~13 MB gz each observed; functions: [\"os.Create .tmp in cmd/report/main.go:114\", \"gzip+csv writes in flush() main.go:130-139\", \"os.Rename main.go:160\"]; retention: no rotati…\n\n### log_source\n- **journal (hotel-report)** `hotel-report:log:journald` [obs/metrics.go:88]: logs go to stdout -> journald; no file log\n  - command: journalctl -u hotel-report --since '30 min ago'; format: zerolog console (RFC3339, no color, svc=report) via systemd stdout capture; records: profile count, per-batch progress with running total, skipped reservation docs (with decode error), fatal errors; final line 'report <path>: N reserv…\n\n### setting\n- **HOTEL_CONFIG -> /etc/hotel/report.json** `hotel-report:setting:hotel-config` [cmd/report/main.go:80]: service config file: the two Report* mongo addresses (values not verified - root-only)\n  - keys_used: [\"ReportReserveMongoAddress\", \"ReportProfileMongoAddress\"]; read_by: obs.ConfigPath() (obs/lifecycle.go:65): $HOTEL_CONFIG, else config.json in cwd; set_in: /etc/hotel/report.json on vps2 (root-only, 600 - values masked/unreadable for monitor user; the two Report* keys hold full mongodb:/…\n- **METRICS_PORT (unset)** `hotel-report:setting:metrics-port` [obs/metrics.go:92]: metrics listener is OFF for the report job\n  - default: unset -> no /metrics listener (obs/metrics.go:92-95); unit does not set it; consequence: no Prometheus target for the report job; prometheus job 'hotel' (mon /etc/prometheus/prometheus.yml lines 21-32) lists vps2:9081-9089 only; note: job runs briefly twice an hour; systemd unit Result is t…\n- **REPORT_BATCH_SIZE** `hotel-report:setting:report-batch-size` [cmd/report/main.go:88]: reservations per batch (env; non-numeric value is fatal)\n  - default_in_code: 20000 (main.go:88); effect: cursor BatchSize and in-memory rows buffer size before flush (main.go:122,148); live_value: 10000 via /etc/systemd/system/hotel-report.service.d/batch.conf (verified with systemctl show)\n- **REPORT_DIR** `hotel-report:setting:report-dir` [cmd/report/main.go:89]: output directory for occupancy CSV.gz (env)\n  - default_in_code: /var/lib/hotel-report (main.go:90); live_value: /var/lib/hotel-report (unit Environment; dir exists, owned by hotel); note: output files carry UTC date\n- **no other outside calls** `hotel-report:calls:none-other` [cmd/report/main.go:6]: only outside calls are the two mongo reads; no consul, no jaeger, no HTTP\n  - answers: calls; checked: read cmd/report/main.go in full; imports only stdlib (gzip, csv, json, os, path, time) + obs + zerolog + mongo-driver; no HTTP client, no gRPC, no consul, no jaeger init in this binary (jaeger/consul code exists in obs/registry for other services only)\n\n### table\n- **profile-db.hotels** `hotel-report:table:hotels` [cmd/report/main.go:101]: all hotel profiles, read-only full scan loaded into memory at start\n  - columns_read: [\"_id\", \"id\", \"name\", \"phoneNumber\", \"description\", \"address.streetNumber\", \"address.streetName\", \"address.city\", \"address.state\", \"address.country\", \"address.postalCode\"]; functions: [\"Find({}) in cmd/report/main.go:101-110 (profile-loader)\"]; instance: mongod@profile on vps3, port 27…\n- **reservation-db.reservation** `hotel-report:table:reservation` [cmd/report/main.go:123]: all reservations, read-only full scan in _id order\n  - columns_read: [\"_id\", \"hotelId\", \"customerName\", \"inDate\", \"outDate\", \"number\"]; functions: [\"batched Find sorted by _id in cmd/report/main.go:122-151 (reservation-cursor)\"]; instance: mongod@reservation on vps3, port 27021 (dbPath /var/lib/mongodb-reservation); live_example: two CSV.gz files (~13 M…\n\n## Dependencies\n### library\n- **github.com/rs/zerolog** `hotel-report:dep:zerolog` [go.mod:15]: structured logging to stdout\n  - declared_version: v1.31.0; running_version: compiled into binary; role: console writer to stdout (RFC3339 time, no color, svc=report field); zerolog level defaults to Info (no LOG_LEVEL handling in this binary)\n- **go.mongodb.org/mongo-driver** `hotel-report:dep:mongo-driver` [go.mod:17]: MongoDB driver (direct dependency)\n  - declared_version: v1.12.2; running_version: compiled into /opt/hotel/current/bin/report (shared repo build; go.mod single version); role: the only database access; Connect/Find/cursor; obs.ClientOptions adds a CommandMonitor for latency metrics\n",
+ "nodes": [
+  {
+   "id": "hotel-report:comp:csv-writer",
+   "level": 2,
+   "service": "hotel report",
+   "type": "component",
+   "kind": "module",
+   "name": "CSV.gz writer (flush)",
+   "summary": "writes rows (gzip CSV, 8 columns) in batches to occupancy-YYYY-MM-DD.csv.gz.tmp, then atomic rename to final name",
+   "details": {
+    "columns": "hotel_id, hotel_name, hotel_summary, city, customer, in_date, out_date, rooms",
+    "behavior": "gzip.NewWriter + csv.NewWriter over the .tmp file; flush() called per batch and once at end (main.go:130-139,155); w.Write/w.Flush return values are IGNORED (main.go:132-134) - a write/flush error is silent; os.Rename .tmp -> final (main.go:160); final line printed via fmt.Printf to stdout (main.go:163)",
+    "join": "profile lookup profiles[r.HotelId] (main.go:146) - a reservation with an unknown hotelId gets zero-value profile fields (empty name/city), not an error"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 113,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:comp:reservation-cursor",
+   "level": 2,
+   "service": "hotel report",
+   "type": "component",
+   "kind": "module",
+   "name": "batched reservation cursor",
+   "summary": "streams reservation-db.reservation sorted by _id with BatchSize=REPORT_BATCH_SIZE; decode errors are logged and the doc skipped",
+   "details": {
+    "behavior": "options.Find().SetBatchSize(batch).SetSort({_id:1}) at main.go:122; cur.Next loop main.go:140; Decode error -> log.Error 'skip reservation' + continue (main.go:142-145); cursor error at end -> log.Fatal (main.go:152)"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 122,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:comp:obs",
+   "level": 2,
+   "service": "hotel report",
+   "type": "component",
+   "kind": "module",
+   "name": "obs (shared)",
+   "summary": "shared obs package: zerolog setup + metrics; report uses obs.Init, obs.ConfigPath, obs.ClientOptions (mongo command-latency monitor)",
+   "details": {
+    "used_from_report": [
+     "obs.Init(\"report\") at main.go:77 (sets svc=report logger; /metrics listener only if METRICS_PORT set - it is NOT set for this unit, so no listener)",
+     "obs.ConfigPath() at main.go:80 ($HOTEL_CONFIG)",
+     "obs.ClientOptions() at obs/seed.go:44 (ApplyURI + MongoMonitor command metrics)"
+    ],
+    "not_used": "no gRPC serve, no consul, no jaeger/tracing init in this job"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 86,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:comp:profile-loader",
+   "level": 2,
+   "service": "hotel report",
+   "type": "component",
+   "kind": "module",
+   "name": "profile loader",
+   "summary": "loads all hotels from profile-db.hotels into an in-memory map[string]profile keyed by hotel id; logs count",
+   "details": {
+    "behavior": "Find({}) over all docs, Decode errors silently skip the doc (main.go:107), log.Info 'loaded N hotel profiles' at main.go:111"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 100,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:dep:zerolog",
+   "level": 2,
+   "service": "hotel report",
+   "type": "dependency",
+   "kind": "library",
+   "name": "github.com/rs/zerolog",
+   "summary": "structured logging to stdout",
+   "details": {
+    "declared_version": "v1.31.0",
+    "running_version": "compiled into binary",
+    "role": "console writer to stdout (RFC3339 time, no color, svc=report field); zerolog level defaults to Info (no LOG_LEVEL handling in this binary)"
+   },
+   "source_file": "go.mod",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:45+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel report",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver (direct dependency)",
+   "details": {
+    "declared_version": "v1.12.2",
+    "running_version": "compiled into /opt/hotel/current/bin/report (shared repo build; go.mod single version)",
+    "role": "the only database access; Connect/Find/cursor; obs.ClientOptions adds a CommandMonitor for latency metrics"
+   },
+   "source_file": "go.mod",
+   "source_line": 17,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:45+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:job:run",
+   "level": 2,
+   "service": "hotel report",
+   "type": "entry_point",
+   "kind": "scheduled_job",
+   "name": "occupancy report run (oneshot)",
+   "summary": "systemd timer fires hotel-report.service (Type=oneshot) every 30 min; builds one CSV.gz per day from reservations joined with hotel profiles",
+   "details": {
+    "trigger": "hotel-report.timer OnCalendar=*:05,35 Persistent=true (verified active on vps2)",
+    "command": "/opt/hotel/current/bin/report",
+    "tasks": [
+     "single task: load all hotels from profile-db, stream reservation-db.reservation sorted by _id in REPORT_BATCH_SIZE batches, join in memory, write occupancy-YYYY-MM-DD.csv.gz (gzip+CSV, tmp file + rename) to $REPORT_DIR"
+    ],
+    "unit": "hotel-report.service (User=hotel, OOMScoreAdjust=-500, Environment=HOTEL_CONFIG=/etc/hotel/report.json REPORT_DIR=/var/lib/hotel-report, REPORT_BATCH_SIZE=10000 via drop-in batch.conf)",
+    "idempotency": "output file is date-stamped; each run overwrites the day's file (tmp+rename); re-runs within the same day rebuild it"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 76,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:api:profile-mongo",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongod@profile (vps3:27018)",
+   "summary": "mongo connection for hotel profiles",
+   "details": {
+    "answers": "calls",
+    "host": "vps3:27018",
+    "protocol": "mongo wire protocol",
+    "purpose": "read profile-db.hotels (full scan, in-memory map)",
+    "target_service": "mongodb (x8) / mongod@profile",
+    "verified": "L1 node + report connects to cfg[ReportProfileMongoAddress] main.go:95"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 95,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:37+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:api:reservation-mongo",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongod@reservation (vps3:27021)",
+   "summary": "mongo connection for reservations",
+   "details": {
+    "answers": "calls",
+    "host": "vps3:27021",
+    "protocol": "mongo wire protocol",
+    "purpose": "read reservation-db.reservation (full scan, batched cursor)",
+    "target_service": "mongodb (x8) / mongod@reservation",
+    "verified": "L1 node + report connects to cfg[ReportReserveMongoAddress] main.go:94"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 94,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:37+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:fs:report-dir",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "file_store",
+   "name": "/var/lib/hotel-report",
+   "summary": "output directory for the daily occupancy CSV.gz files",
+   "details": {
+    "file_pattern": "occupancy-YYYY-MM-DD.csv.gz (UTC date), written as .tmp then renamed; re-runs same day overwrite the day's file; ~13 MB gz each observed",
+    "functions": [
+     "os.Create .tmp in cmd/report/main.go:114",
+     "gzip+csv writes in flush() main.go:130-139",
+     "os.Rename main.go:160"
+    ],
+    "retention": "no rotation or cleanup job found (only writes; dir listing showed only 2 files)",
+    "write": "hotel report is the only writer"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 113,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:37+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:log:journald",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "journal (hotel-report)",
+   "summary": "logs go to stdout -> journald; no file log",
+   "details": {
+    "command": "journalctl -u hotel-report --since '30 min ago'",
+    "format": "zerolog console (RFC3339, no color, svc=report) via systemd stdout capture",
+    "records": "profile count, per-batch progress with running total, skipped reservation docs (with decode error), fatal errors; final line 'report <path>: N reservations in <duration>' printed via fmt.Printf (main.go:163)",
+    "rotated_by": "journald default",
+    "type": "default (stdout captured by journald; no file logs)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:59:01+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:setting:hotel-config",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "setting",
+   "name": "HOTEL_CONFIG -> /etc/hotel/report.json",
+   "summary": "service config file: the two Report* mongo addresses (values not verified - root-only)",
+   "details": {
+    "keys_used": [
+     "ReportReserveMongoAddress",
+     "ReportProfileMongoAddress"
+    ],
+    "read_by": "obs.ConfigPath() (obs/lifecycle.go:65): $HOTEL_CONFIG, else config.json in cwd",
+    "set_in": "/etc/hotel/report.json on vps2 (root-only, 600 - values masked/unreadable for monitor user; the two Report* keys hold full mongodb:// URIs incl. password)"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 80,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:45+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:setting:metrics-port",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "setting",
+   "name": "METRICS_PORT (unset)",
+   "summary": "metrics listener is OFF for the report job",
+   "details": {
+    "default": "unset -> no /metrics listener (obs/metrics.go:92-95); unit does not set it",
+    "consequence": "no Prometheus target for the report job; prometheus job 'hotel' (mon /etc/prometheus/prometheus.yml lines 21-32) lists vps2:9081-9089 only",
+    "note": "job runs briefly twice an hour; systemd unit Result is the practical health signal"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 92,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:48+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:setting:report-batch-size",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "setting",
+   "name": "REPORT_BATCH_SIZE",
+   "summary": "reservations per batch (env; non-numeric value is fatal)",
+   "details": {
+    "default_in_code": "20000 (main.go:88)",
+    "effect": "cursor BatchSize and in-memory rows buffer size before flush (main.go:122,148)",
+    "live_value": "10000 via /etc/systemd/system/hotel-report.service.d/batch.conf (verified with systemctl show)"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:48+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:setting:report-dir",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "setting",
+   "name": "REPORT_DIR",
+   "summary": "output directory for occupancy CSV.gz (env)",
+   "details": {
+    "default_in_code": "/var/lib/hotel-report (main.go:90)",
+    "live_value": "/var/lib/hotel-report (unit Environment; dir exists, owned by hotel)",
+    "note": "output files carry UTC date"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 89,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:48+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:calls:none-other",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "setting",
+   "name": "no other outside calls",
+   "summary": "only outside calls are the two mongo reads; no consul, no jaeger, no HTTP",
+   "details": {
+    "answers": "calls",
+    "checked": "read cmd/report/main.go in full; imports only stdlib (gzip, csv, json, os, path, time) + obs + zerolog + mongo-driver; no HTTP client, no gRPC, no consul, no jaeger init in this binary (jaeger/consul code exists in obs/registry for other services only)"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 6,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:37+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:table:hotels",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "table",
+   "name": "profile-db.hotels",
+   "summary": "all hotel profiles, read-only full scan loaded into memory at start",
+   "details": {
+    "columns_read": [
+     "_id",
+     "id",
+     "name",
+     "phoneNumber",
+     "description",
+     "address.streetNumber",
+     "address.streetName",
+     "address.city",
+     "address.state",
+     "address.country",
+     "address.postalCode"
+    ],
+    "functions": [
+     "Find({}) in cmd/report/main.go:101-110 (profile-loader)"
+    ],
+    "instance": "mongod@profile on vps3, port 27018",
+    "read_write": "read only",
+    "note": "same collection the hotel profile service reads/writes; report is a cross-service consumer"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 101,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:37+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-report:table:reservation",
+   "level": 2,
+   "service": "hotel report",
+   "type": "resource",
+   "kind": "table",
+   "name": "reservation-db.reservation",
+   "summary": "all reservations, read-only full scan in _id order",
+   "details": {
+    "columns_read": [
+     "_id",
+     "hotelId",
+     "customerName",
+     "inDate",
+     "outDate",
+     "number"
+    ],
+    "functions": [
+     "batched Find sorted by _id in cmd/report/main.go:122-151 (reservation-cursor)"
+    ],
+    "instance": "mongod@reservation on vps3, port 27021 (dbPath /var/lib/mongodb-reservation)",
+    "live_example": "two CSV.gz files (~13 MB each) present in /var/lib/hotel-report on vps2",
+    "read_write": "read only"
+   },
+   "source_file": "cmd/report/main.go",
+   "source_line": 123,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:58:37+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 267,
+   "src": "hotel-report:job:run",
+   "dst": "hotel-report:comp:csv-writer",
+   "type": "passes_through",
+   "details": {
+    "order": "3 (flush per batch + final flush)"
+   },
+   "updated_at": "2026-12-03T10:59:01+00:00"
+  },
+  {
+   "id": 265,
+   "src": "hotel-report:job:run",
+   "dst": "hotel-report:comp:profile-loader",
+   "type": "passes_through",
+   "details": {
+    "order": "1"
+   },
+   "updated_at": "2026-12-03T10:59:01+00:00"
+  },
+  {
+   "id": 266,
+   "src": "hotel-report:job:run",
+   "dst": "hotel-report:comp:reservation-cursor",
+   "type": "passes_through",
+   "details": {
+    "order": "2"
+   },
+   "updated_at": "2026-12-03T10:59:01+00:00"
+  },
+  {
+   "id": 270,
+   "src": "hotel-report:comp:csv-writer",
+   "dst": "hotel-report:fs:report-dir",
+   "type": "uses",
+   "details": {
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T10:59:01+00:00"
+  },
+  {
+   "id": 268,
+   "src": "hotel-report:comp:profile-loader",
+   "dst": "hotel-report:table:hotels",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T10:59:01+00:00"
+  },
+  {
+   "id": 269,
+   "src": "hotel-report:comp:reservation-cursor",
+   "dst": "hotel-report:table:reservation",
+   "type": "uses",
+   "details": {
+    "action": "read"
+   },
+   "updated_at": "2026-12-03T10:59:01+00:00"
+  },
+  {
+   "id": 273,
+   "src": "svc:hotel-report",
+   "dst": "hotel-report:log:journald",
+   "type": "writes_to",
+   "details": {
+    "how": "journald stdout capture",
+    "action": "write"
+   },
+   "updated_at": "2026-12-03T10:59:05+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "5 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}

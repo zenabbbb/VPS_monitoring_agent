@@ -1,0 +1,688 @@
+{
+ "markdown": "# Service hotel geo (Level 2)\n\n- code_folder: cmd/geo; config: /etc/hotel/config.json (GeoPort=8083, GeoMongoAddress=vps3:27017 user geo authSource admin, consulAddress=vps1:8500, jaegerAddress=mon:6831, GeoIP unset), /etc/hotel/geo.env (LOG_LEVEL, METRICS_PORT, GC, JAEGER_SAMPLE_RATIO, TLS); deploy_path: /opt/hotel/current/bin/geo…\n\n## Entry points\n### backend_route\n- **Geo/Nearby** `hotel-geo:route:Geo/Nearby` [services/geo/server.go:95]: gRPC route returning hotel IDs within a radius of a lat/lon\n  - method: Geo/Nearby; input: lat, lon (float32); output: hotelIds []string (max 5 within 10 km, in-memory clustering index); handler: services/geo/server.go:95; consul_name: srv-geo; grpc_port: 8083\n  - passes through: geo Server, geoindex ClusteringIndex\n- **gRPC health service** `hotel-geo:route:health` [obs/lifecycle.go:19]: Standard gRPC health check service registered on the same server\n  - handler: obs/lifecycle.go:19 ServeGRPC registers healthpb health server and sets SERVING; method: health v1 Check; grpc_port: 8083\n\n## Components\n### client\n- **registry.Client (consul)** `hotel-geo:dep:consul` [services/geo/server.go:56]: Consul registration client (srv-geo)\n  - role: service registration in consul (Register/Deregister srv-geo, uuid instance id); declared: repo package hotel/registry\n  - uses: consul agent API (vps1:8500) (call)\n\n### component\n- **geoindex ClusteringIndex** `hotel-geo:comp:geoIndex` [services/geo/server.go:34]: In-memory spatial index loaded from Mongo at startup; KNearest queries\n  - class: geoindex.ClusteringIndex (services/geo/server.go:34); newGeoIndex() (server.go:139) loads all geo-db.geo docs into an in-memory index at startup; behavior: In-memory spatial index; all reads served from memory after startup, no live DB reads during requests\n\n### middleware\n- **obs package (interceptors, lifecycle)** `hotel-geo:comp:obs` [obs/lifecycle.go:1]: Shared package: gRPC interceptors, health service, graceful shutdown, metrics\n  - what: gRPC health + tracing/metrics interceptor chain (obs.ServerOptions adds otgrpc.OpenTracingServerInterceptor then ServerInterceptor); graceful shutdown on SIGTERM/SIGINT (5s max, deregister from consul); shared_by: all hotel services\n  - uses: jaeger agent (mon:6831/udp) (call)\n\n### service_class\n- **geo Server** `hotel-geo:comp:Server` [services/geo/server.go:31]: Main gRPC server struct; handles Nearby, manages lifecycle and consul registration\n  - class: Server (services/geo/server.go:31) — implements GeoServer; Run() starts gRPC on :8083 with keepalive (120s timeout, PermitWithoutStream), registers in consul, deregisters on SIGTERM/SIGINT via obs.ServeGRPC; getNearbyPoints() does KNearest on the in-memory index (max 5 results, 10 km radius);…\n  - uses: mongo geo-db (vps3:27017) (call), geo-db.geo collection (read)\n\n## Resources\n### config_file\n- **/etc/hotel/config.json** `hotel-geo:setting:config.json` [cmd/geo/main.go:23]: Service config: mongo address, port, IP, jaeger and consul addresses\n  - keys_used_by_geo: [\"GeoMongoAddress\", \"GeoPort\", \"GeoIP\", \"jaegerAddress\", \"consulAddress\"]; env_file: /etc/hotel/geo.env (HOTEL_CONFIG=/etc/hotel/config.json set by systemd unit hotel@.service); location: /etc/hotel/config.json on vps2; type: json map[string]string\n\n### external_api\n- **consul agent API (vps1:8500)** `hotel-geo:api:consul` [registry/registry.go:77]: Outbound call: registers/deregisters srv-geo in the consul agent on vps1\n  - action: call; answers: calls; host: vps1:8500; how: HTTP consul API; target_service: consul; usage: Agent().ServiceRegister(srv-geo) at startup with gRPC health check (5s interval, 2s timeout, deregister after 30m); ServiceDeregister on SIGTERM/SIGINT and after graceful stop\n- **jaeger agent (mon:6831/udp)** `hotel-geo:api:jaeger` [tracing/tracer.go:34]: Outbound call: span reporting to the jaeger agent on mon over UDP\n  - action: call; answers: calls; host: mon:6831/udp; how: UDP thrift compact (jaeger reporter, buffer flush 1s); target_service: jaeger; usage: every gRPC RPC span is reported via otgrpc interceptor + jaeger client; probabilistic sampler, ratio from JAEGER_SAMPLE_RATIO (default 0.01)\n- **mongo geo-db (vps3:27017)** `hotel-geo:api:mongo` [cmd/geo/db.go:39]: Outbound call: mongo client to the geo instance on vps3 (startup read + conditional seed only)\n  - action: call; answers: calls; db: geo-db, collection geo; host: vps3:27017; how: mongo wire protocol (connection string from config key GeoMongoAddress, user geo, authSource admin, password masked); target_service: mongodb (x8); usage: connect at startup; SeedOnce inserts 80 points only if collectio…\n\n### log_source\n- **stdout → journald (zerolog)** `hotel-geo:log:stdout` [obs/metrics.go:88]: Zerolog to stdout captured by journald; request path logs only at trace/debug (off by default)\n  - command: journalctl -u hotel@geo; custom: zerolog ConsoleWriter to stdout (RFC3339 time, no color, svc=geo, Caller); captured by journald via systemd unit hotel@geo; records: lifecycle/startup (config read, mongo connect, seed, consul register, metrics on :9083), gRPC serve, graceful shutdown; reque…\n\n### setting\n- **Environment variables** `hotel-geo:setting:env` [tune/setting.go:96]: Env vars: LOG_LEVEL, METRICS_PORT, GC, JAEGER_SAMPLE_RATIO, HOTEL_CONFIG\n  - env_vars: [\"HOTEL_CONFIG (path to config.json, set by systemd unit)\", \"LOG_LEVEL (default info; controls zerolog global level)\", \"METRICS_PORT (metrics HTTP listener; unset = no listener; unit sets 9083)\", \"GC (GC percent, default 100)\", \"JAEGER_SAMPLE_RATIO (default 0.01, capped at 1.0)\"]; location…\n- **config.json geo keys (verified values)** `hotel-geo:setting:config.values` [cmd/geo/main.go:36]: Verified geo config keys: port 8083, mongo vps3:27017, consul vps1:8500, jaeger mon:6831, GeoIP unset\n  - keys_verified_on_vps2: {\"GeoPort\": \"8083\", \"GeoMongoAddress\": \"vps3:27017 user geo authSource admin (password omitted/masked)\", \"GeoIP\": \"NOT present in config -> empty -> registry.Register falls back to getLocalIP() (first non-loopback IPv4)\", \"consulAddress\": \"vps1:8500\", \"jaegerAddress\": \"mon:683…\n\n### table\n- **geo-db.geo collection** `hotel-geo:table:geo` [cmd/geo/db.go:49]: MongoDB collection holding hotel lat/lon points; seeded at startup, read once into memory\n  - columns: [\"hotelId (string)\", \"lat (float64)\", \"lon (float64)\"]; functions: [\"initializeDatabase in cmd/geo/db.go (seed 80 points if empty)\", \"newGeoIndex in services/geo/server.go (full read into memory at startup)\"]; index: ascending on hotelId (created by obs.SeedOnce); db: geo-db; port: 27017; w…\n\n## Dependencies\n### library\n- **go.mongodb.org/mongo-driver** `hotel-geo:dep:mongo-driver` [cmd/geo/db.go:10]: MongoDB driver (connection, BSON, command monitor)\n  - role: MongoDB driver; connection, BSON, command monitor for metrics; declared: go.mod (go.mongodb.org/mongo-driver)\n- **google.golang.org/grpc** `hotel-geo:dep:grpc` [services/geo/server.go:20]: gRPC framework (server, keepalive, health)\n  - role: gRPC framework; server options, keepalive, health service; declared: go.mod (google.golang.org/grpc)\n- **hailocab/go-geoindex** `hotel-geo:dep:go-geoindex` [services/geo/server.go:15]: In-memory spatial index library (ClusteringIndex)\n  - role: in-memory geo spatial index (ClusteringIndex, KNearest); declared: go.mod (github.com/hailocab/go-geoindex)\n- **rs/zerolog** `hotel-geo:dep:zerolog` [obs/metrics.go:16]: Structured logging library\n  - role: structured logging to stdout (RFC3339 timestamps, no color, svc field); level hook counts app_log_messages_total; declared: go.mod (github.com/rs/zerolog)\n- **uber/jaeger-client-go** `hotel-geo:dep:jaeger-client` [tracing/tracer.go:10]: Jaeger tracer client (spans via UDP to jaeger agent)\n  - role: Jaeger tracer (probabilistic sampler, flushes to jaeger agent via UDP 6831); otgrpc interceptor for spans on every RPC; declared: go.mod (github.com/uber/jaeger-client-go)\n",
+ "nodes": [
+  {
+   "id": "hotel-geo:dep:consul",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "component",
+   "kind": "client",
+   "name": "registry.Client (consul)",
+   "summary": "Consul registration client (srv-geo)",
+   "details": {
+    "role": "service registration in consul (Register/Deregister srv-geo, uuid instance id)",
+    "declared": "repo package hotel/registry"
+   },
+   "source_file": "services/geo/server.go",
+   "source_line": 56,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:comp:geoIndex",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "component",
+   "kind": "component",
+   "name": "geoindex ClusteringIndex",
+   "summary": "In-memory spatial index loaded from Mongo at startup; KNearest queries",
+   "details": {
+    "class": "geoindex.ClusteringIndex (services/geo/server.go:34); newGeoIndex() (server.go:139) loads all geo-db.geo docs into an in-memory index at startup",
+    "behavior": "In-memory spatial index; all reads served from memory after startup, no live DB reads during requests"
+   },
+   "source_file": "services/geo/server.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:comp:obs",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "component",
+   "kind": "middleware",
+   "name": "obs package (interceptors, lifecycle)",
+   "summary": "Shared package: gRPC interceptors, health service, graceful shutdown, metrics",
+   "details": {
+    "what": "gRPC health + tracing/metrics interceptor chain (obs.ServerOptions adds otgrpc.OpenTracingServerInterceptor then ServerInterceptor); graceful shutdown on SIGTERM/SIGINT (5s max, deregister from consul)",
+    "shared_by": "all hotel services"
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 1,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:comp:Server",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "component",
+   "kind": "service_class",
+   "name": "geo Server",
+   "summary": "Main gRPC server struct; handles Nearby, manages lifecycle and consul registration",
+   "details": {
+    "class": "Server (services/geo/server.go:31) — implements GeoServer; Run() starts gRPC on :8083 with keepalive (120s timeout, PermitWithoutStream), registers in consul, deregisters on SIGTERM/SIGINT via obs.ServeGRPC; getNearbyPoints() does KNearest on the in-memory index (max 5 results, 10 km radius)",
+    "shared": "tune.Init, obs.Init, obs.ServeGRPC, obs.Exit"
+   },
+   "source_file": "services/geo/server.go",
+   "source_line": 31,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:dep:mongo-driver",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "dependency",
+   "kind": "library",
+   "name": "go.mongodb.org/mongo-driver",
+   "summary": "MongoDB driver (connection, BSON, command monitor)",
+   "details": {
+    "role": "MongoDB driver; connection, BSON, command monitor for metrics",
+    "declared": "go.mod (go.mongodb.org/mongo-driver)"
+   },
+   "source_file": "cmd/geo/db.go",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:dep:grpc",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "dependency",
+   "kind": "library",
+   "name": "google.golang.org/grpc",
+   "summary": "gRPC framework (server, keepalive, health)",
+   "details": {
+    "role": "gRPC framework; server options, keepalive, health service",
+    "declared": "go.mod (google.golang.org/grpc)"
+   },
+   "source_file": "services/geo/server.go",
+   "source_line": 20,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:dep:go-geoindex",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "dependency",
+   "kind": "library",
+   "name": "hailocab/go-geoindex",
+   "summary": "In-memory spatial index library (ClusteringIndex)",
+   "details": {
+    "role": "in-memory geo spatial index (ClusteringIndex, KNearest)",
+    "declared": "go.mod (github.com/hailocab/go-geoindex)"
+   },
+   "source_file": "services/geo/server.go",
+   "source_line": 15,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:dep:zerolog",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "dependency",
+   "kind": "library",
+   "name": "rs/zerolog",
+   "summary": "Structured logging library",
+   "details": {
+    "role": "structured logging to stdout (RFC3339 timestamps, no color, svc field); level hook counts app_log_messages_total",
+    "declared": "go.mod (github.com/rs/zerolog)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 16,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:dep:jaeger-client",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "dependency",
+   "kind": "library",
+   "name": "uber/jaeger-client-go",
+   "summary": "Jaeger tracer client (spans via UDP to jaeger agent)",
+   "details": {
+    "role": "Jaeger tracer (probabilistic sampler, flushes to jaeger agent via UDP 6831); otgrpc interceptor for spans on every RPC",
+    "declared": "go.mod (github.com/uber/jaeger-client-go)"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 10,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:route:Geo/Nearby",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "Geo/Nearby",
+   "summary": "gRPC route returning hotel IDs within a radius of a lat/lon",
+   "details": {
+    "method": "Geo/Nearby",
+    "input": "lat, lon (float32)",
+    "output": "hotelIds []string (max 5 within 10 km, in-memory clustering index)",
+    "handler": "services/geo/server.go:95",
+    "consul_name": "srv-geo",
+    "grpc_port": 8083
+   },
+   "source_file": "services/geo/server.go",
+   "source_line": 95,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:route:health",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "entry_point",
+   "kind": "backend_route",
+   "name": "gRPC health service",
+   "summary": "Standard gRPC health check service registered on the same server",
+   "details": {
+    "handler": "obs/lifecycle.go:19 ServeGRPC registers healthpb health server and sets SERVING",
+    "method": "health v1 Check",
+    "grpc_port": 8083
+   },
+   "source_file": "obs/lifecycle.go",
+   "source_line": 19,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:setting:config.json",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "config_file",
+   "name": "/etc/hotel/config.json",
+   "summary": "Service config: mongo address, port, IP, jaeger and consul addresses",
+   "details": {
+    "keys_used_by_geo": [
+     "GeoMongoAddress",
+     "GeoPort",
+     "GeoIP",
+     "jaegerAddress",
+     "consulAddress"
+    ],
+    "env_file": "/etc/hotel/geo.env (HOTEL_CONFIG=/etc/hotel/config.json set by systemd unit hotel@.service)",
+    "location": "/etc/hotel/config.json on vps2",
+    "type": "json map[string]string"
+   },
+   "source_file": "cmd/geo/main.go",
+   "source_line": 23,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:api:consul",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "consul agent API (vps1:8500)",
+   "summary": "Outbound call: registers/deregisters srv-geo in the consul agent on vps1",
+   "details": {
+    "action": "call",
+    "answers": "calls",
+    "host": "vps1:8500",
+    "how": "HTTP consul API",
+    "target_service": "consul",
+    "usage": "Agent().ServiceRegister(srv-geo) at startup with gRPC health check (5s interval, 2s timeout, deregister after 30m); ServiceDeregister on SIGTERM/SIGINT and after graceful stop"
+   },
+   "source_file": "registry/registry.go",
+   "source_line": 77,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:37:38+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:api:jaeger",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "jaeger agent (mon:6831/udp)",
+   "summary": "Outbound call: span reporting to the jaeger agent on mon over UDP",
+   "details": {
+    "action": "call",
+    "answers": "calls",
+    "host": "mon:6831/udp",
+    "how": "UDP thrift compact (jaeger reporter, buffer flush 1s)",
+    "target_service": "jaeger",
+    "usage": "every gRPC RPC span is reported via otgrpc interceptor + jaeger client; probabilistic sampler, ratio from JAEGER_SAMPLE_RATIO (default 0.01)"
+   },
+   "source_file": "tracing/tracer.go",
+   "source_line": 34,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:37:38+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:api:mongo",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "external_api",
+   "name": "mongo geo-db (vps3:27017)",
+   "summary": "Outbound call: mongo client to the geo instance on vps3 (startup read + conditional seed only)",
+   "details": {
+    "action": "call",
+    "answers": "calls",
+    "db": "geo-db, collection geo",
+    "host": "vps3:27017",
+    "how": "mongo wire protocol (connection string from config key GeoMongoAddress, user geo, authSource admin, password masked)",
+    "target_service": "mongodb (x8)",
+    "usage": "connect at startup; SeedOnce inserts 80 points only if collection empty; newGeoIndex does one full Find into the in-memory index; no calls per request"
+   },
+   "source_file": "cmd/geo/db.go",
+   "source_line": 39,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:37:38+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:log:stdout",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "log_source",
+   "name": "stdout → journald (zerolog)",
+   "summary": "Zerolog to stdout captured by journald; request path logs only at trace/debug (off by default)",
+   "details": {
+    "command": "journalctl -u hotel@geo",
+    "custom": "zerolog ConsoleWriter to stdout (RFC3339 time, no color, svc=geo, Caller); captured by journald via systemd unit hotel@geo",
+    "records": "lifecycle/startup (config read, mongo connect, seed, consul register, metrics on :9083), gRPC serve, graceful shutdown; request-level detail at Trace (off by default) and Debug (off)",
+    "level": "default info (LOG_LEVEL from /etc/hotel/geo.env; tune/setting.go default info)"
+   },
+   "source_file": "obs/metrics.go",
+   "source_line": 88,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:36:15+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:setting:env",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "setting",
+   "name": "Environment variables",
+   "summary": "Env vars: LOG_LEVEL, METRICS_PORT, GC, JAEGER_SAMPLE_RATIO, HOTEL_CONFIG",
+   "details": {
+    "env_vars": [
+     "HOTEL_CONFIG (path to config.json, set by systemd unit)",
+     "LOG_LEVEL (default info; controls zerolog global level)",
+     "METRICS_PORT (metrics HTTP listener; unset = no listener; unit sets 9083)",
+     "GC (GC percent, default 100)",
+     "JAEGER_SAMPLE_RATIO (default 0.01, capped at 1.0)"
+    ],
+    "location": "unit file EnvironmentFile=/etc/hotel/geo.env; defaults in tune/setting.go and tracing/tracer.go"
+   },
+   "source_file": "tune/setting.go",
+   "source_line": 96,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:29+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:setting:config.values",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "setting",
+   "name": "config.json geo keys (verified values)",
+   "summary": "Verified geo config keys: port 8083, mongo vps3:27017, consul vps1:8500, jaeger mon:6831, GeoIP unset",
+   "details": {
+    "keys_verified_on_vps2": {
+     "GeoPort": "8083",
+     "GeoMongoAddress": "vps3:27017 user geo authSource admin (password omitted/masked)",
+     "GeoIP": "NOT present in config -> empty -> registry.Register falls back to getLocalIP() (first non-loopback IPv4)",
+     "consulAddress": "vps1:8500",
+     "jaegerAddress": "mon:6831"
+    },
+    "note": "GeoIP absent so consul registration uses auto-detected local IP",
+    "source": "/etc/hotel/config.json (vps2)",
+    "type": "json map[string]string"
+   },
+   "source_file": "cmd/geo/main.go",
+   "source_line": 36,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:36:15+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  },
+  {
+   "id": "hotel-geo:table:geo",
+   "level": 2,
+   "service": "hotel geo",
+   "type": "resource",
+   "kind": "table",
+   "name": "geo-db.geo collection",
+   "summary": "MongoDB collection holding hotel lat/lon points; seeded at startup, read once into memory",
+   "details": {
+    "columns": [
+     "hotelId (string)",
+     "lat (float64)",
+     "lon (float64)"
+    ],
+    "functions": [
+     "initializeDatabase in cmd/geo/db.go (seed 80 points if empty)",
+     "newGeoIndex in services/geo/server.go (full read into memory at startup)"
+    ],
+    "index": "ascending on hotelId (created by obs.SeedOnce)",
+    "db": "geo-db",
+    "port": 27017,
+    "writes": "only at startup seed (80 points) if collection empty; no writes during requests"
+   },
+   "source_file": "cmd/geo/db.go",
+   "source_line": 49,
+   "flagged": false,
+   "flag_note": null,
+   "incomplete": false,
+   "updated_at": "2026-12-03T10:34:20+00:00",
+   "updated_commit": "4f6a50a9d50a05393f4ff96fe9395d9254c9bb91",
+   "run_id": 1
+  }
+ ],
+ "edges": [
+  {
+   "id": 171,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:comp:Server",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 172,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:comp:geoIndex",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 173,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:comp:obs",
+   "type": "contains",
+   "details": {},
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 174,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:dep:consul",
+   "type": "contains",
+   "details": [
+    {
+     "class": "registry.Client (consul)"
+    }
+   ],
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 184,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:dep:go-geoindex",
+   "type": "depends_on",
+   "details": {
+    "declared": "v0.0.0-20160127134810-64631bfe9711"
+   },
+   "updated_at": "2026-12-03T10:36:29+00:00"
+  },
+  {
+   "id": 182,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:dep:grpc",
+   "type": "depends_on",
+   "details": {
+    "declared": "v1.56.3"
+   },
+   "updated_at": "2026-12-03T10:36:29+00:00"
+  },
+  {
+   "id": 186,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:dep:jaeger-client",
+   "type": "depends_on",
+   "details": {
+    "declared": "v2.30.0+incompatible"
+   },
+   "updated_at": "2026-12-03T10:36:29+00:00"
+  },
+  {
+   "id": 183,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:dep:mongo-driver",
+   "type": "depends_on",
+   "details": {
+    "declared": "v1.12.2"
+   },
+   "updated_at": "2026-12-03T10:36:29+00:00"
+  },
+  {
+   "id": 185,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:dep:zerolog",
+   "type": "depends_on",
+   "details": {
+    "declared": "v1.31.0"
+   },
+   "updated_at": "2026-12-03T10:36:29+00:00"
+  },
+  {
+   "id": 169,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:route:Geo/Nearby",
+   "type": "exposes",
+   "details": {
+    "method": "Geo/Nearby"
+   },
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 170,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:route:health",
+   "type": "exposes",
+   "details": {
+    "handler": "obs.ServeGRPC registers healthpb"
+   },
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 175,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:table:geo",
+   "type": "holds",
+   "details": {
+    "note": "read into memory at startup; no live DB reads per request"
+   },
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 176,
+   "src": "hotel-geo:route:Geo/Nearby",
+   "dst": "hotel-geo:comp:Server",
+   "type": "passes_through",
+   "details": {},
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 177,
+   "src": "hotel-geo:route:Geo/Nearby",
+   "dst": "hotel-geo:comp:geoIndex",
+   "type": "passes_through",
+   "details": {
+    "note": "KNearest on in-memory index"
+   },
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 188,
+   "src": "hotel-geo:comp:Server",
+   "dst": "hotel-geo:api:mongo",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T10:37:38+00:00"
+  },
+  {
+   "id": 178,
+   "src": "hotel-geo:comp:Server",
+   "dst": "hotel-geo:table:geo",
+   "type": "uses",
+   "details": {
+    "action": "read",
+    "note": "full collection read into memory in newGeoIndex() at startup; seeded only when empty"
+   },
+   "updated_at": "2026-12-03T10:35:15+00:00"
+  },
+  {
+   "id": 190,
+   "src": "hotel-geo:comp:obs",
+   "dst": "hotel-geo:api:jaeger",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T10:37:38+00:00"
+  },
+  {
+   "id": 189,
+   "src": "hotel-geo:dep:consul",
+   "dst": "hotel-geo:api:consul",
+   "type": "uses",
+   "details": {
+    "action": "call"
+   },
+   "updated_at": "2026-12-03T10:37:38+00:00"
+  },
+  {
+   "id": 187,
+   "src": "svc:hotel-geo",
+   "dst": "hotel-geo:log:stdout",
+   "type": "writes_to",
+   "details": {
+    "note": "zerolog to stdout, captured by journald"
+   },
+   "updated_at": "2026-12-03T10:36:29+00:00"
+  }
+ ],
+ "questions": [
+  {
+   "id": "starts",
+   "question": "What gives the service work to do?",
+   "state": "nodes",
+   "why": "2 node(s)"
+  },
+  {
+   "id": "passes",
+   "question": "Which main parts of the code handle the work after it comes in?",
+   "state": "nodes",
+   "why": "4 node(s)"
+  },
+  {
+   "id": "stores",
+   "question": "What does it store, and where?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  },
+  {
+   "id": "calls",
+   "question": "What does it call outside itself?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "settings",
+   "question": "What settings change how it behaves, and where are they set?",
+   "state": "nodes",
+   "why": "3 node(s)"
+  },
+  {
+   "id": "depends",
+   "question": "What does it depend on?",
+   "state": "nodes",
+   "why": "5 node(s)"
+  },
+  {
+   "id": "logs",
+   "question": "Where does it log?",
+   "state": "nodes",
+   "why": "1 node(s)"
+  }
+ ]
+}
