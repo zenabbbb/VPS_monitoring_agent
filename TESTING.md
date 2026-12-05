@@ -128,7 +128,7 @@ Test data: 80 hotels, 501 users, about 500,000 bookings (May 2015 – Dec 2016).
 
 ### B3. Set up vpsmon and build the memory
 
-Same as A3: log in as `admin`, paste the OpenRouter key under **Settings**, then **Agent runs → Start full build**. Our builds on this app took 58–101 minutes and 3.3–4.1 million tokens.
+Same as A3: log in as `admin`, paste the OpenRouter key under **Settings: secrets LLM API key**, then **Agent runs → Start full build**. Our builds on this app took 58–101 minutes and 3.3–4.1 million tokens.
 
 Optional, to let alerts start investigations on their own (as in our alert-driven tests):
 
