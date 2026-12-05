@@ -16,6 +16,12 @@ production problems and write reports.
 
 See `DESIGN.md` for the decisions and `docs/API.md` for the dashboard API.
 
+## Testing it (start here)
+
+To test VPS Monitor, read [TESTING.md](TESTING.md) and watch the demo video [docs/vpsmon-demo.mp4](docs/vpsmon-demo.mp4)
+(2 min 42 s). TESTING.md has 1-click AWS launch links for two test apps (Social Network and Hotel Reservation),
+step-by-step instructions, how we graded vpsmon against plain Qwen Code, and our results.
+
 ## Install (Debian 12+, main server)
 
 ```bash
