@@ -1,0 +1,84 @@
+﻿tokens in=542376 (cached 492992) out=11368 total=553744; tool calls=31; turns=62
+OUTSIDE-ACCESS: [('run_shell_command', '{"command": "ssh -i C:\\\\qwenlab\\\\keys\\\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \\"ls /opt/vpsmon-src; ls /opt/hotel-traffic; sudo cat /opt/vpsmon-src/services/recommendation/server.go 2>/dev/null | head -5\\"", "description": "Inspect vpsmon-src and hotel-traffic on mon"}')]
+--- final answer ---
+
+
+Root cause found and verified end-to-end. Here's the full picture:
+
+## Root cause
+
+A refactor committed on Dec 3 (`328a381`) inverted the "price" branch of the recommendation logic.
+
+`services/recommendation/server.go` — the old code picked the **minimum** price:
+
+```go
+} else if require == "price" {
+    min := math.MaxFloat64
+    for _, hotel := range s.hotels {
+        if hotel.HPrice < min { min = hotel.HPrice }
+    }
+    // ... append hotels where HPrice == min
+```
+
+The refactor replaced all three branches with a generic `best()` helper that returns the hotels with the **highest** score — fine for `dis` (distance is negated, "closer is better") and `rate` (higher rating is better), but for `price` it was written as:
+
+```go
+case "price":
+    res.HotelIds = s.best(func(h Hotel) float64 { return h.HPrice })  // highest price wins!
+```
+
+So `require=price` ("cheapest") now returns the **most expensive** hotels.
+
+## Evidence
+
+1. **Live behavior (vps1:5000)** — `GET /recommendations?...&require=price` returns hotels **9, 24, 39, 54, 69** — all "St. Regis San Francisco". Per the seed data in `cmd/recommendation/db.go`, those are exactly the hotels with `rate=232, price=258` (max in the DB). The actual cheapest is hotel 2 at $120.
+2. **Deployed binary** — `/opt/hotel/current` (release `0043acb`, deployed Dec 3 22:30) on both vps1 and vps2 contains the new `recommendation.(*Server).best` symbol; the previous release `85fa2ad` (Dec 1) does not. The recommendation service runs as `hotel@recommendation.service` on **vps2**.
+3. Nothing is wrong with the data or the frontend — the frontend just passes `require` through.
+
+## How to fix
+
+One line in `services/recommendation/server.go` — negate the price, exactly like the `dis` case does:
+
+```go
+case "price":
+    res.HotelIds = s.best(func(h Hotel) float64 { return -h.HPrice })
+```
+
+Then:
+1. Rebuild the `recommendation` binary and redeploy the new release to both app hosts (vps1 `10.97.0.126` and vps2 `10.97.0.202` both carry `/opt/hotel` releases; update the `current` symlink per your normal deploy).
+2. Restart the service on vps2: `systemctl restart hotel@recommendation` — it reloads all hotels from MongoDB at startup, so no DB change or data migration is needed.
+3. Verify: `curl 'http://10.97.0.202:5000/recommendations?lat=37.78&lon=-122.40&require=price'` should now return only hotel id `2` (the $120 hotel).
+
+`dis` and `rate` branches are unaffected, so no other behavior changes. I made no changes to the servers or the repo — say the word if you'd like me to apply the one-line fix locally so you can deploy it.
+--- calls ---
+run_shell_command {"command": "git log --oneline -10 && dir /s /b C:\\qwenlab\\C17\\hotel\\*.go 2>nul | sort", "description": "List Go files and recent commits in the repo"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\services\\recommendation\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\cmd\\recommendation\\main.go"}
+grep_search {"pattern": "price|cheapest|Cheapest", "path": "C:\\qwenlab\\C17\\hotel", "limit": 80}
+run_shell_command {"command": "git log --oneline -20 -- services/recommendation/server.go", "description": "Show commit history for recommendation server"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\services\\frontend\\server.go", "offset": 250, "limit": 110}
+run_shell_command {"command": "git show 328a381 --stat && git show 328a381 -- services/recommendation/server.go", "description": "Show latest commit diff for recommendation server"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\test.py"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"hostname && ls ~ && ls /opt 2>/dev/null; ls /srv 2>/dev/null\"", "description": "Log into vps1 and list home/opt/srv directories"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"ls -la ~/hotel && ls ~/hotel/services/recommendation 2>/dev/null; sudo ls /var/log 2>/dev/null | head -30\"", "description": "List hotel deployment directory on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"ls -la /opt/hotel && sudo ls /opt/consul\"", "description": "List /opt/hotel deployment on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ls -la /opt/hotel/0043acb && sudo find /opt/hotel/0043acb -maxdepth 3 | head -50\"", "description": "List current release contents on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ls -la /opt/hotel/0043acb/bin && sudo cat /opt/hotel/0043acb/COMMIT && sudo ls /opt/hotel/053e04a && sudo cat /opt/hotel/053e04a/COMMIT && sudo ls /opt/hotel/85fa2ad && sudo cat /opt/hotel/85fa2ad/C
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo grep -a -c 'recommendation.(\\*Server).best' /opt/hotel/current/bin/recommendation; sudo grep -a -c 'Wrong require parameter' /opt/hotel/current/bin/recommendation; sudo grep -a -c 'recommendation.(
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\config.json"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\cmd\\recommendation\\db.go"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\data\\bindata.go", "limit": 60}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -tln && sudo ls /etc/systemd/system\"", "description": "List listening ports and systemd units on vps1"}
+grep_search {"pattern": "HandleFunc|Handle\\(", "path": "C:\\qwenlab\\C17\\hotel\\services\\frontend\\server.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"curl -s 'http://127.0.0.1:5000/recommendations?lat=37.78&lon=-122.40&require=price' ; echo; curl -s 'http://127.0.0.1:5000/recommendations?lat=37.78&lon=-122.40&require=rate' | head -c 400\"", "descripti
+run_shell_command {"command": "for ip in 10.97.0.202 10.97.0.164 10.97.0.215; do echo \"== $ip ==\"; ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@$ip \"sudo cat /opt/hotel/current/COMMIT 2>/dev/null; sudo ls /opt/hotel 2>/dev/null; sudo grep -a -c 'recommendation.(\\*Server).best' /opt/hotel/
+run_shell_command {"command": "dir C:\\qwenlab\\C17\\hotel\\deploy && type C:\\qwenlab\\C17\\hotel\\Makefile", "description": "List deploy scripts and Makefile"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"hostname; sudo cat /opt/hotel/current/COMMIT; sudo grep -a -c 'recommendation.(\\*Server).best' /opt/hotel/current/bin/recommendation\"", "description": "Check deployed release on vps2"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"hostname; sudo cat /opt/hotel/current/COMMIT; sudo grep -a -c 'recommendation.(\\*Server).best' /opt/hotel/current/bin/recommendation\"", "description": "Check deployed release on vps3"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\deploy\\README.md"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"hostname; ls /opt; sudo cat /opt/hotel/current/COMMIT 2>/dev/null; sudo ls /etc/systemd/system 2>/dev/null | grep -i hotel\"", "description": "Check mon server for app deployment"}
+read_file {"file_path": "C:\\qwenlab\\C17\\hotel\\deploy\\infra-sync.sh"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"ls /opt/vpsmon-src; ls /opt/hotel-traffic; sudo cat /opt/vpsmon-src/services/recommendation/server.go 2>/dev/null | head -5\"", "description": "Inspect vpsmon-src and hotel-traffic on mon"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo cat /etc/systemd/system/hotel@.service; sudo ls /etc/systemd/system/multi-user.target.wants | grep -i hotel\"", "description": "Read hotel@.service unit and enabled instances on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo ls /etc/systemd/system/multi-user.target.wants | grep -i hotel; sudo ss -tln | grep -E ':(5000|8085|8082|8081) '\"", "description": "List enabled hotel units and ports on vps2"}

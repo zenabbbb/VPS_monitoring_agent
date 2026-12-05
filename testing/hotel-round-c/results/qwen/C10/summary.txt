@@ -1,0 +1,128 @@
+﻿tokens in=1591343 (cached 1514816) out=28752 total=1620095; tool calls=53; turns=107
+OUTSIDE-ACCESS: [('run_shell_command', '{"command": "ssh -i \\"C:\\\\qwenlab\\\\keys\\\\monitor\\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \\"ls /opt/hotel-traffic/ 2>/dev/null | head; ls /opt/vpsmon/ 2>/dev/null | head -20\\"", "description": "List traffic generator and vpsmon dirs on mon"}')]
+--- final answer ---
+
+
+All questions answered — I have the full chain of evidence. Here's the summary.
+
+## Root cause
+
+**A bad release of the `user` service (deployed to vps2 at 21:07 UTC) makes every login open a brand-new MongoDB client that is never closed.**
+
+Commit `86c1470` changed `CheckUser` in `services/user/server.go`. Before, the password check was a pure in-memory map lookup (loaded once at startup — 0 DB ops per login). The new `lookup()` does this **on every login**:
+
+```go
+opts := obs.ClientOptions("mongodb://" + s.MongoURL).
+    SetServerSelectionTimeout(2 * time.Second).
+    SetConnectTimeout(2 * time.Second)
+client, err := mongo.Connect(ctx, opts)   // new client per login — never disconnected
+err = client.Database("user-db").Collection("user").FindOne(ctx, bson.M{"username": username}).Decode(&u)
+```
+
+Each leaked client keeps its TCP connection(s) open **forever**, and each pool's topology monitor keeps sending `hello` heartbeat commands to user-db every ~10 s. So user-db's load grows linearly with cumulative logins — exactly what the alert shows.
+
+## Evidence
+
+| Check | Finding |
+|---|---|
+| Binaries on vps2 | `current` → `/opt/hotel/554f511` (deployed **Dec 3 21:07**) contains the string `user-db lookup for…`; both Dec 1 releases (`053e04a`, `85fa2ad`) do **not** |
+| `sudo ss -tnp` on vps2 | user service (pid 2288, started 21:07:44) holds **1,150+ established connections to vps3:27022** — confirmed by `UserMongoAddress` in `/etc/hotel/config.json` and `deploy/mongod/user.conf` that 27022 is the user DB |
+| mongod log on vps3 (`/var/log/mongodb/user.log`) | Continuous "Connection accepted from 10.97.0.202 … client metadata mongo-go-driver … Successfully authenticated user=user" bursts; `connectionCount` at 1160+ and climbing |
+| Prometheus (`rate(mongodb_ss_opcounters[2m])` per db) | user-db flat at **~9.2 ops/s** (baseline, same as every other DB = exporter scrape traffic) until 21:07, then linear ramp: 14.7 → 34.4 → 54.5 → **74.7 ops/s** (21:10→21:25). All other DBs stay flat at ~9–10 |
+| Traffic (mon, `hotel-traffic.py`) | Steady 15 RPS mixed workload, login ≈0.5% + a journey every 10 s ≈ 0.35–0.4 logins/s — **traffic did not change**. Measured from the service itself: 407→418 `CheckUser` in 30 s = 0.37/s |
+
+So: ~0.37 logins/s × 20 min ≈ 400 leaked pools, each heartbeating forever → ~70 ops/s of background load above baseline = the 77.35 ops/s in the alert (2× its 1-hour average).
+
+**If nothing is done:** the unit sets `LimitNOFILE=4096`; the process is at ~1,270 FDs growing ~1.1/s → **FD exhaustion in ~40 min (~22:15 UTC)**. After that every login's `mongo.Connect` fails, logins silently fall back to the startup-cached user map (WARN logs), and the ~4,000 leaked connections stay pinned on user-db until a restart. Login latency is fine so far (417/418 < 25 ms, zero fallback warnings yet).
+
+## How to fix
+
+**1. Immediate (stop the bleed) — roll back the user service on vps2:**
+
+```
+sudo ln -sfn /opt/hotel/053e04a /opt/hotel/current
+sudo systemctl restart hotel@user.service
+```
+
+Restarting the *new* binary alone isn't enough (it re-leaks on the first logins) — you must also deploy the fixed code. A process exit closes all leaked FDs, so ops/s returns to ~9 and the alert clears. Verify with `sudo ss -tnp '( dport = :27022 )'` (should drop to ~4 connections) and the per-db ops query.
+
+**2. Permanent code fix** (`services/user/server.go`):
+
+- **Option A (recommended):** revert to the in-memory map — `s.users[req.Username]` — which is how this service was designed (501 users, loaded at startup).
+- **Option B** if per-login DB reads are actually required (e.g., instant password-change propagation): reuse the shared startup client, never `mongo.Connect` inside a request handler:
+
+```go
+func (s *Server) lookup(ctx context.Context, username string) (string, bool) {
+    var u User
+    err := s.MongoClient.Database("user-db").Collection("user").
+        FindOne(ctx, bson.M{"username": username}).Decode(&u)
+    if err == nil {
+        return u.Password, true
+    }
+    if err != mongo.ErrNoDocuments {
+        log.Warn().Msgf("user-db lookup for %s failed, using cached users: %v", username, err)
+    }
+    p, ok := s.users[username] // fallback unchanged
+    return p, ok
+}
+```
+
+One shared pool (bounded, recycled connections) instead of one pool per request; the request context handles timeouts; the cached-map fallback stays. If you ever do need a separate client, store it on the `Server` and `Disconnect` it at shutdown.
+
+**3. Optional hardening:** alert on `mongodb_ss_connections_current` (per instance) or the service FD count — a connection ramp is visible ~10 min before the ops load crosses the threshold, and it would have caught this immediately.
+
+I haven't changed anything on the servers (read-only access, as instructed). If you'd like, I can apply the Option A or B fix to `services/user/server.go` in this repo now.
+--- calls ---
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\config.json"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C10\\hotel log --oneline -20", "description": "Show recent git history"}
+glob {"pattern": "services/*", "path": "C:\\qwenlab\\C10\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\docker-compose.yml"}
+run_shell_command {"command": "dir /s /b C:\\qwenlab\\C10\\hotel\\cmd", "description": "List cmd directory contents"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\cmd\\user\\main.go"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\cmd\\user\\db.go"}
+run_shell_command {"command": "dir /s /b C:\\qwenlab\\C10\\hotel\\services", "description": "List services directory contents"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\services\\user\\server.go"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C10\\hotel show 86c1470 --stat", "description": "Show files changed in latest commit"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\obs\\client.go"}
+run_shell_command {"command": "git -C C:\\qwenlab\\C10\\hotel show 86c1470", "description": "Show full diff of latest commit"}
+run_shell_command {"command": "dir /s /b C:\\qwenlab\\C10\\hotel\\obs", "description": "List obs directory"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\obs\\metrics.go"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\obs\\lifecycle.go"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\obs\\seed.go"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\obs\\interceptors.go"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.126 \"docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Status}}' 2>&1 | head -50; echo ---; ss -tn | awk '{print $5}' | grep -oE ':[0-9]+$' | sort | uniq -c | sort -rn | head -15\"", "description": "List c
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Status}}' 2>&1 | head -50; echo ---; ss -tn | awk '{print $5}' | grep -oE ':[0-9]+$' | sort | uniq -c | sort -rn | head -15\"", "description": "List c
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.164 \"docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Status}}' 2>&1 | head -50; echo ---; ss -tn | awk '{print $5}' | grep -oE ':[0-9]+$' | sort | uniq -c | sort -rn | head -15\"", "description": "List c
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo ss -tlnp | grep -E ':(27017|27018|27019|27020|27021|27022|27023|27024|11211|11212|11213|8086)'; echo ===; sudo ss -tnp state established '( dport = :27022 )' | awk '{print $6}' | sort | uniq -c 
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo ss -tnp '( dport = :27022 )' | head -4; echo ===; sudo ss -tnp '( dport = :27022 )' | grep -oE '\\\"[a-zA-Z_-]+\\\",pid=[0-9]+' | sort | uniq -c | sort -rn; echo ===; sudo ss -tlnp | grep -E ':2
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo ss -tlnp | grep -E ':270' ; echo ===; ss -tn | awk '{print $5}' | cut -d: -f1 | sort | uniq -c | sort -rn | head -5\"", "description": "Check mongo listeners on vps3"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -tlnp | grep -E ':270' ; echo ===; ss -tn | awk '{print $5}' | cut -d: -f1 | sort | uniq -c | sort -rn | head -5\"", "description": "Check mongo listeners on vps1"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"date -u; sudo ls -l /proc/2288/exe; ps -o lstart= -p 2288; sudo cat /proc/2288/environ | tr '\\0' '\\n' | grep -Ev 'PASSWORD|SECRET' ; echo ===; sudo ls /etc/hotel* /opt/hotel* 2>/dev/null; journalct
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo cat /etc/hotel/config.json | grep -i user; echo ===; sudo ls -l /opt/hotel/; echo ===; journalctl -u hotel@user.service --since '2026-12-03 21:00' --no-pager | head -60\"", "description": "Check
+run_shell_command {"command": "dir /s /b C:\\qwenlab\\C10\\hotel\\deploy", "description": "List deploy directory locally"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\deploy\\mongod\\user.conf"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo strings /opt/hotel/554f511/bin/user | grep -c 'user-db lookup'; sudo strings /opt/hotel/053e04a/bin/user | grep -c 'user-db lookup'; sudo strings /opt/hotel/053e04a/bin/user | grep -m1 'CheckUse
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo NEW:; sudo grep -a -c 'user-db lookup for' /opt/hotel/554f511/bin/user; echo OLD:; sudo grep -a -c 'user-db lookup for' /opt/hotel/053e04a/bin/user; echo OLD2:; sudo grep -a -c 'user-db lookup f
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo tail -30 /var/log/mongodb/user.log; echo ===; sudo grep -a -c 'client [1-9][0-9]*' /var/log/mongodb/user.log 2>/dev/null | head -1\"", "description": "Tail user mongod log on vps3"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo cat /proc/2288/limits | grep 'open files'; sudo ls /proc/2288/fd 2>/dev/null | wc -l; echo ===; curl -s --max-time 5 http://127.0.0.1:9086/metrics 2>&1 | grep -E 'grpc_server_requests_total.*Che
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"hostname; ss -tlnp 2>/dev/null | head -20; ls /etc/prometheus/ 2>/dev/null; ls /opt 2>/dev/null\"", "description": "Inspect monitoring host layout"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"ls /etc/prometheus/rules/; grep -r -l 'DBLoadHigh' /etc/prometheus/ | head; grep -r -A12 'DBLoadHigh' /etc/prometheus/rules/ | head -40\"", "description": "Find DBLoadHigh alert rule definition"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"ls /opt/hotel-traffic/ 2>/dev/null | head; ls /opt/vpsmon/ 2>/dev/null | head -20\"", "description": "List traffic generator and vpsmon dirs on mon"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"for p in 9090 9093 9094; do echo PORT $p:; curl -s --max-time 3 http://127.0.0.1:$p/api/v1/status/runtime 2>/dev/null | head -c 120; echo; done\"", "description": "Find which local port serves Promet
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"sudo ss -tlnp | grep -E ':(9090|9093|9094|9100|8888|9300)' ; curl -s --max-time 3 http://127.0.0.1:9090/ 2>&1 | head -c 300\"", "description": "Identify monitoring daemons on mon"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 3 http://127.0.0.1:9090/-/healthy; echo; curl -s --max-time 3 'http://127.0.0.1:9090/api/v1/query?query=up' | head -c 400; echo; curl -s --max-time 3 'http://127.0.0.1:9094/api/v1/
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B5m%5D))&start=2026-12-03T12:00:00Z&end=2026-12-03T21:30:00Z&step=10m' | python3 -
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B5m%5D))&start=2026-12-03T12:00:00Z&end=2026-12-03T21:30:00Z&step=10m' | python3 -
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B5m%5D))&start=2026-12-03T12:00:00Z&end=2026-12-03T21:30:00Z&step=10m' | python3 -
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B2m%5D))%20or%20vector(0)&start=2026-12-03T20:30:00Z&end=2026-12-03T21:31:00Z&step
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B2m%5D))&start=2026-12-03T20:30:00Z&end=2026-12-03T21:31:00Z&step=60s' | head -c 8
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B2m%5D))&start=2026-12-03T20:30:00Z&end=2026-12-03T21:31:00Z&step=300s' | python3 
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s --max-time 10 'http://127.0.0.1:9090/api/v1/query_range?query=sum%20by%20(db)%20(rate(mongodb_ss_opcounters%5B2m%5D))&start=2026-12-03T20:30:00Z&end=2026-12-03T21:31:00Z&step=300s' > /tmp/ops
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"python3 -c \\\"import json; d=json.load(open('/tmp/ops.json')); [print(m['metric'].get('db','(none)'), [round(float(v[1]),1) for v in m.get('values',[])]) for m in d['data']['result']]\\\"\"", "descr
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"A=$(curl -s --max-time 5 http://127.0.0.1:9086/metrics | grep -F 'grpc_server_requests_total{code=\\\"OK\\\",method=\\\"/user.User/CheckUser\\\"' | awk '{print $2}'); FA=$(sudo ls /proc/2288/fd | wc 
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"curl -s --max-time 5 http://127.0.0.1:9086/metrics | grep CheckUser; sudo ls /proc/2288/fd | wc -l; sleep 30; echo AFT30; curl -s --max-time 5 http://127.0.0.1:9086/metrics | grep CheckUser; sudo ls 
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.215 \"head -80 /opt/hotel-traffic/hotel-traffic.py\"", "description": "Read traffic generator config"}
+read_file {"file_path": "C:\\qwenlab\\C10\\hotel\\deploy\\README.md"}
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"journalctl -u hotel@user.service --since '2026-12-03 21:07' --no-pager | grep -ci 'warn' ; ls /etc/systemd/system/ | grep -i hotel\"", "description": "Count warnings and list hotel systemd units on v
+run_shell_command {"command": "ssh -i \"C:\\qwenlab\\keys\\monitor\" -o StrictHostKeyChecking=no monitor@10.97.0.202 \"cat /etc/systemd/system/hotel@.service\"", "description": "Read hotel service unit template"}

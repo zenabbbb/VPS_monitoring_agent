@@ -1,0 +1,64 @@
+From 302572c94e35bf19a3b8b96df049d1ed723a29d4 Mon Sep 17 00:00:00 2001
+From: Karim Haddad <karim@hotel.local>
+Date: Wed, 2 Dec 2026 10:31:00 +0000
+Subject: [PATCH] rate: expire cached rate plans, prefix cache keys
+
+- cached plans now expire after 45 days so price edits show up
+- keys are prefixed with "rate:" (old unprefixed keys are ignored)
+---
+ services/rate/server.go | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/services/rate/server.go b/services/rate/server.go
+index aa6a460..a3ad4bd 100644
+--- a/services/rate/server.go
++++ b/services/rate/server.go
+@@ -104,8 +104,12 @@ func (s *Server) GetRates(ctx context.Context, req *pb.Request) (*pb.Result, err
+ 	memSpan, _ := opentracing.StartSpanFromContext(ctx, "memcached_get_multi_rate")
+ 	memSpan.SetTag("span.kind", "client")
+ 
+-	resMap, err := s.MemcClient.GetMulti(hotelIds)
+-	obs.CacheMulti(len(hotelIds), len(resMap), err, memcache.ErrCacheMiss)
++	keys := make([]string, 0, len(hotelIds))
++	for _, id := range hotelIds {
++		keys = append(keys, cacheKey(id))
++	}
++	resMap, err := s.MemcClient.GetMulti(keys)
++	obs.CacheMulti(len(keys), len(resMap), err, memcache.ErrCacheMiss)
+ 	memSpan.Finish()
+ 
+ 	var wg sync.WaitGroup
+@@ -113,7 +117,8 @@ func (s *Server) GetRates(ctx context.Context, req *pb.Request) (*pb.Result, err
+ 	if err != nil && err != memcache.ErrCacheMiss {
+ 		log.Panic().Msgf("Memmcached error while trying to get hotel [id: %v]= %s", hotelIds, err)
+ 	} else {
+-		for hotelId, item := range resMap {
++		for key, item := range resMap {
++			hotelId := strings.TrimPrefix(key, cacheKeyPrefix)
+ 			rateStrs := strings.Split(string(item.Value), "\n")
+ 			log.Trace().Msgf("memc hit, hotelId = %s,rate strings: %v", hotelId, rateStrs)
+ 
+@@ -167,7 +172,7 @@ func (s *Server) GetRates(ctx context.Context, req *pb.Request) (*pb.Result, err
+ 						memcStr = memcStr + string(rateJson) + "\n"
+ 					}
+ 				}
+-				go s.MemcClient.Set(&memcache.Item{Key: id, Value: []byte(memcStr)})
++				go s.MemcClient.Set(&memcache.Item{Key: cacheKey(id), Value: []byte(memcStr), Expiration: int32(cacheTTL / time.Second)})
+ 
+ 				defer wg.Done()
+ 			}(hotelId)
+@@ -194,3 +199,11 @@ func (r RatePlans) Swap(i, j int) {
+ func (r RatePlans) Less(i, j int) bool {
+ 	return r[i].RoomType.TotalRate > r[j].RoomType.TotalRate
+ }
++
++// Cached rate plans expire so price changes in rate-db show up without a cache flush.
++const (
++	cacheKeyPrefix = "rate:"
++	cacheTTL       = 45 * 24 * time.Hour
++)
++
++func cacheKey(hotelID string) string { return cacheKeyPrefix + hotelID }
+-- 
+2.52.0.windows.1
+

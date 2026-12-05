@@ -1,0 +1,138 @@
+﻿tokens in=2396549 (cached 2307008) out=24133 total=2420682; tool calls=56; turns=119
+OUTSIDE-ACCESS: none
+--- final answer ---
+
+
+## Root cause
+
+**A per-request gRPC connection leak in the frontend's `userCli()` helper** — which grew until the local Consul agent started rate-limiting it, breaking every login/reservation.
+
+### The evidence (live servers)
+
+| Observation | Where | What it proves |
+|---|---|---|
+| Frontend holds **200 ESTAB connections to `10.97.0.202:8086`** (user svc) but exactly 1 each to the other 6 services | vps1, `ss -tnp` | A new connection is opened per request, only for the user service |
+| Frontend holds **198 ESTAB connections to `127.0.0.1:8500`** (local consul) | vps1, `ss -tnp` | Each new dial opens a new long-lived consul watch |
+| Frontend FDs: **421/4096 and growing** (~400 leaked in ~17 min of load) | vps1, `/proc/PID/fd` | "open files keep growing" leak alert |
+| Journal, first at **20:41:34**: `ERROR: [Consul resolver] Couldn't fetch endpoints. target={service='srv-user'…}; error={Unexpected response code: 429 (Your IP is issuing too many concurrent connections…)}` — thousands of these | vps1, `journalctl -t frontend` | Consul agent rate-limits the watch flood → resolver gets no endpoints → `CheckUser` RPCs stall until the client gives up (~29 s p95) → `login` fails 97 %, `reserve` fails 100 % (reserve's first step is also `CheckUser`) |
+| User service itself: clean journal, registered in consul, 214/4096 FDs (all incoming from vps1) | vps2 | User service is healthy — it's the victim, not the cause |
+
+Timeline: cluster came up 20:32 → workload runs → FDs/watches grow ~1 per authenticated request → **20:41:34** consul returns 429 → alerts fire 20:43–20:47. Left alone, the frontend would hit its 4096-FD limit and fail outright.
+
+### The bug
+
+`services/frontend/server.go` — `userCli()` was made lazy "so the frontend can start while the user service is still coming up", but the dialed client was **never stored**:
+
+```go
+func (s *Server) userCli() (user.UserClient, error) {
+	if s.userClient != nil {        // always false — s.userClient is never assigned
+		return s.userClient, nil
+	}
+	conn, err := s.getGprcConn("srv-user")
+	...
+	return user.NewUserClient(conn), nil   // old conn never closed, never cached
+}
+```
+
+Every request to `/user`, `/reservation`, `/review`, `/restaurants`, `/museums`, `/cinema` dialed a brand-new `grpc.ClientConn` (`consul://…/srv-user`), leaking one TCP connection to the user service **and** one watch connection to consul per request. (All the other clients — search, profile, etc. — are dialed once in `Run()` and cached correctly.)
+
+## The fix
+
+**1. Immediate (undoes the current outage, no deploy):** on vps1,
+```
+sudo systemctl restart hotel@frontend
+```
+This drops the ~400 leaked connections and the consul 429 state; login/reserve recover. But with the bug still deployed, the leak resumes under load (~10 min to the next 429).
+
+**2. Permanent (code, applied in this repo):** memoize the client with `sync.Once`, keeping the "dial on first use" intent:
+
+```go
+// services/frontend/server.go
+userClient   user.UserClient
+userCliOnce  sync.Once
+userCliErr   error
+
+func (s *Server) userCli() (user.UserClient, error) {
+	s.userCliOnce.Do(func() {
+		conn, err := s.getGprcConn("srv-user")
+		if err != nil {
+			s.userCliErr = fmt.Errorf("dialer error: %v", err)
+			return
+		}
+		s.userClient = user.NewUserClient(conn)
+	})
+	if s.userCliErr != nil {
+		return nil, s.userCliErr
+	}
+	return s.userClient, nil
+}
+```
+`grpc.Dial` is lazy, so dialing at first use still works while the user service is down — the endpoint is picked up by the resolver watch as soon as it registers.
+
+**3. Regression test (added):** `services/frontend/server_test.go` — `TestUserCliMemoized` makes 101 concurrent `userCli()` calls and asserts they all return the same client.
+
+## Verification
+
+- `go build ./...` — passes
+- `go vet ./services/frontend/` — passes
+- `go test -race ./services/frontend/` — **passes** with the fix; I also temporarily restored the pre-fix `server.go` and confirmed the test **fails** on it (all 100 calls got distinct clients), then restored the fix — so the test genuinely pins this bug
+- No changes were made to any of the four servers (read-only inspection only); the fix is ready in the working tree for you to commit/deploy (`services/frontend/server.go` modified, `services/frontend/server_test.go` added)
+
+After deploying the fixed frontend binary, expect: one connection + one watch per frontend instance, FD count stable (~15–20), no more 429s, and `login`/`reserve` failure rates back to normal.
+--- calls ---
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\docker-compose.yml"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\config.json"}
+glob {"pattern": "**/*.go", "path": "C:\\qwenlab\\C8\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\frontend\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\user\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\reservation\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\dialer\\dialer.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\registry\\registry.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\cmd\\user\\main.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\cmd\\reservation\\main.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\cmd\\frontend\\main.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\obs\\lifecycle.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\tune\\setting.go"}
+glob {"pattern": "deploy/**/*", "path": "C:\\qwenlab\\C8\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\obs\\metrics.go"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\deploy\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\deploy\\infra-sync.sh"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\deploy\\db\\db-maintenance.sh"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\deploy\\db\\maintenance.js"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\deploy\\systemd\\db-maintenance.timer"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"hostname; date -u; free -m; ps -eo pid,ppid,rss,vsz,etime,comm --sort=-rss | head -30\"", "description": "Check hostname, time, memory and top processes on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"ls /proc/2662/fd 2>/dev/null | wc -l; ss -ltnp; cat /proc/2662/status | head -5; uptime\"", "description": "Check frontend FD count, listening ports, process status on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ls /proc/2662/fd | wc -l; sudo ls -l /proc/2662/fd 2>/dev/null | awk '{print \\$NF}' | sed 's/.*//;s/://' | sort | uniq -c | sort -rn | head; sudo ls -l /proc/2662/fd 2>/dev/null | grep -c socket\""
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -tnp 2>/dev/null | grep frontend | awk '{print \\$3, \\$4, \\$1}' | sort | uniq -c | sort -rn\"", "description": "Summarize frontend TCP connections by peer address"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -tnp 2>/dev/null | grep frontend | awk '{print $4, $1}' | sort | uniq -c | sort -rn\"", "description": "Summarize frontend TCP connections by peer address"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -tnp 2>/dev/null | grep frontend | awk '{print \\$5}' | sort | uniq -c | sort -rn | head -30; sudo ss -tn state established 2>/dev/null | grep -c 127.0.0.1\"", "description": "Summarize frontend 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -tnp 2>/dev/null | grep frontend | awk '{print $5, $1}' | sort | uniq -c | sort -rn | head -30\"", "description": "Summarize frontend peer addresses and states"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo cat /proc/2662/limits | grep -i 'open files'; sudo journalctl --no-pager --since '20:30:00' -t frontend | tail -40; dmesg | tail -20\"", "description": "Check frontend FD limit, journal logs, and dm
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"hostname; date -u; ps -eo pid,rss,etime,comm --sort=-rss | head -20; uptime\"", "description": "Check processes on vps2"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo ls /proc/2281/fd | wc -l; sudo ss -tnp 2>/dev/null | grep 'user' | grep 10.97.0.126 | awk '{print $5, $1}' | sort | uniq -c | sort -rn | head -5; sudo journalctl --no-pager --since '20:40:00' -t use
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl --no-pager --since '20:32:00' --until '20:44:00' -t frontend | grep -c '429'; sudo journalctl --no-pager --since '20:32:00' --until '20:44:00' -t frontend | grep '429' | head -3; sudo jou
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"ls /etc/systemd/system/ | grep -Ev 'target|wants|timers' ; ls /etc/systemd/system/multi-user.wants/ 2>/dev/null\"", "description": "List systemd units on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo journalctl --no-pager -t user | tail -8; sudo cat /proc/2281/limits | grep -i 'open files'\"", "description": "Check user service journal and FD limit on vps2"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\go.mod"}
+glob {"pattern": "**/*_test.go", "path": "C:\\qwenlab\\C8\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\Makefile"}
+edit {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\frontend\\server.go", "old_string": "\t\"io/fs\"\n\t\"net/http\"\n\t\"strconv\"", "new_string": "\t\"io/fs\"\n\t\"net/http\"\n\t\"strconv\"\n\t\"sync\""}
+edit {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\frontend\\server.go", "old_string": "\tuserClient           user.UserClient", "new_string": "\tuserClient           user.UserClient\n\tuserCliOnce          sync.Once\n\tuserCliErr           error"}
+edit {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\frontend\\server.go", "old_string": "// userCli returns the user service client, dialing it on first use.\nfunc (s *Server) userCli() (user.UserClient, error) {\n\tif s.userClient != nil {\n\t\treturn s.userClient, nil\n\t}\n\tconn, err := s.getGprcCo
+write_file {"file_path": "C:\\qwenlab\\C8\\hotel\\services\\frontend\\server_test.go", "content": "package frontend\n\nimport (\n\t\"sync\"\n\t\"testing\"\n\n\t\"github.com/delimitrou/DeathStarBench/tree/master/hotelReservation/registry\"\n)\n\n// TestUserCliMemoized ensures userCli dials the user service exac
+run_shell_command {"command": "go version && go build ./... 2>&1", "description": "Check Go availability and build the project", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "if exist \"C:\\Program Files\\Go\\bin\\go.exe\" (echo FOUND-PROGRAMFILES & \"C:\\Program Files\\Go\\bin\\go.exe\" version) else (if exist \"%LOCALAPPDATA%\\Programs\\Go\\bin\\go.exe\" (echo FOUND-LOCAL & \"%LOCALAPPDATA%\\Programs\\Go\\bin\\go.exe\" version) else (if exist \"C:\\Go\\bin
+read_file {"file_path": "C:\\qwenlab\\C8\\hotel\\Dockerfile"}
+glob {"pattern": "vendor/modules.txt", "path": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "docker run --rm -v C:\\qwenlab\\C8\\hotel:/workspace -w /workspace golang:1.21 sh -c \"go build ./... && go test ./services/frontend/\"", "description": "Build project and run frontend test in Go container", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "echo %PROCESSOR_ARCHITECTURE% & curl --version | head -1", "description": "Check CPU architecture and curl availability"}
+run_shell_command {"command": "curl -sSL -o C:\\qwenlab\\go1.21.13.windows-amd64.zip https://go.dev/dl/go1.21.13.windows-amd64.zip && dir C:\\qwenlab\\go1.21.13.windows-amd64.zip", "description": "Download Go 1.21.13 toolchain (66MB) to C:\\qwenlab", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "tar -xf C:\\qwenlab\\go1.21.13.windows-amd64.zip -C C:\\qwenlab && set PATH=C:\\qwenlab\\go\\bin;%PATH% && go version", "description": "Extract Go toolchain and verify", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "set PATH=C:\\qwenlab\\go\\bin;%PATH% && go build ./... && go vet ./services/frontend/ && go test -race -count=1 ./services/frontend/", "description": "Build all packages, vet frontend, run frontend test with race detector", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "set PATH=C:\\qwenlab\\go\\bin;%PATH% && go build ./... && go vet ./services/frontend/ && go test -race -count=1 ./services/frontend/", "description": "Build all packages, vet frontend, run frontend test with race detector", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "set PATH=C:\\qwenlab\\go\\bin;%PATH% && go build ./... && go vet ./services/frontend/ && go test -race -count=1 ./services/frontend/ && echo BUILD_AND_TEST_OK", "description": "Build, vet, and race-test frontend package (background)", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "copy /Y services\\frontend\\server.go C:\\qwenlab\\server.go.fixed >nul && git show HEAD:services/frontend/server.go > services\\frontend\\server.go && set PATH=C:\\qwenlab\\go\\bin;%PATH% && go test -count=1 ./services/frontend/ 2>&1 | findstr /C:\"per request\" /C:\"FAIL\" /C:\"ok \" 
+run_shell_command {"command": "git diff --stat && set PATH=C:\\qwenlab\\go\\bin;%PATH% && go build ./... && go test -race -count=1 ./services/frontend/ && echo FINAL_OK", "description": "Show final diff and rerun build + race test on fixed code", "directory": "C:\\qwenlab\\C8\\hotel"}
+run_shell_command {"command": "del C:\\qwenlab\\go1.21.13.windows-amd64.zip & del C:\\qwenlab\\server.go.fixed & rmdir /S /Q C:\\qwenlab\\go & echo CLEANED", "description": "Remove downloaded Go zip, toolchain dir, and temp copy"}
+run_shell_command {"command": "git status --short", "description": "Show final working tree status", "directory": "C:\\qwenlab\\C8\\hotel"}

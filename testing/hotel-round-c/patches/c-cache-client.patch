@@ -1,0 +1,136 @@
+From 28ac104269a261c28048930fede531ca1899d9cf Mon Sep 17 00:00:00 2001
+From: Lina Saab <lina@hotel.local>
+Date: Wed, 2 Dec 2026 09:40:00 +0000
+Subject: [PATCH] tune: one memcached client builder, MEMC_MAX_IDLE, settings
+ doc
+
+- NewMemCClient and NewMemCClient2 now share one builder
+- MEMC_TIMEOUT is now in milliseconds
+- add MEMC_MAX_IDLE (default 512)
+- warn on invalid env values instead of using 0
+- add docs/tuning.md
+---
+ docs/tuning.md  | 14 +++++++++++
+ tune/setting.go | 66 ++++++++++++++++++++++++-------------------------
+ 2 files changed, 47 insertions(+), 33 deletions(-)
+ create mode 100644 docs/tuning.md
+
+diff --git a/docs/tuning.md b/docs/tuning.md
+new file mode 100644
+index 0000000..58290e0
+--- /dev/null
++++ b/docs/tuning.md
+@@ -0,0 +1,14 @@
++# Runtime settings
++
++Every service reads these from its environment (`/etc/hotel/<service>.env`).
++
++| Variable | Default | Meaning |
++|---|---|---|
++| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warning`, `error` |
++| `GC` | `100` | Go GC target percent |
++| `MEMC_TIMEOUT` | `2` | memcached read/write timeout, in milliseconds |
++| `MEMC_MAX_IDLE` | `512` | idle memcached connections kept per server |
++| `METRICS_PORT` | unset | port for `/metrics`; no listener when unset |
++| `JAEGER_SAMPLE_RATIO` | see `tracing/tracer.go` | share of requests traced |
++
++Bad values are ignored with a warning in the service log, and the default is used.
+diff --git a/tune/setting.go b/tune/setting.go
+index f78bc91..fc64ae8 100644
+--- a/tune/setting.go
++++ b/tune/setting.go
+@@ -19,12 +19,19 @@ var (
+ 	defaultLogLevel         string = "info"
+ )
+ 
+-func setGCPercent() {
+-	ratio := defaultGCPercent
+-	if val, ok := os.LookupEnv("GC"); ok {
+-		ratio, _ = strconv.Atoi(val)
++// envInt reads a whole number from the environment, falling back to def when unset or invalid.
++func envInt(key string, def int) int {
++	if val, ok := os.LookupEnv(key); ok {
++		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
++			return n
++		}
++		log.Warn().Msgf("Tune: ignoring %s=%q, using %d", key, val, def)
+ 	}
++	return def
++}
+ 
++func setGCPercent() {
++	ratio := envInt("GC", defaultGCPercent)
+ 	debug.SetGCPercent(ratio)
+ 	log.Info().Msgf("Tune: setGCPercent to %d", ratio)
+ }
+@@ -52,45 +59,38 @@ func setLogLevel() {
+ 	log.Info().Msgf("Set global log level: %s", logLevel)
+ }
+ 
+-func GetMemCTimeout() int {
+-	timeout := defaultMemCTimeout
+-	if val, ok := os.LookupEnv("MEMC_TIMEOUT"); ok {
+-		timeout, _ = strconv.Atoi(val)
+-	}
+-	log.Info().Msgf("Tune: GetMemCTimeout %d", timeout)
++// GetMemCTimeout is the read/write timeout of the memcached client (MEMC_TIMEOUT, milliseconds).
++func GetMemCTimeout() time.Duration {
++	timeout := time.Duration(envInt("MEMC_TIMEOUT", defaultMemCTimeout)) * time.Millisecond
++	log.Info().Msgf("Tune: GetMemCTimeout %v", timeout)
+ 	return timeout
+ }
+ 
+-// Hack of memcache.New to avoid 'no server error' during running
+-func NewMemCClient(server ...string) *memcache.Client {
++// GetMemCMaxIdleConns is how many idle connections the memcached client keeps per server (MEMC_MAX_IDLE).
++func GetMemCMaxIdleConns() int {
++	return envInt("MEMC_MAX_IDLE", defaultMemCMaxIdleConns)
++}
++
++func newMemCClient(servers ...string) *memcache.Client {
+ 	ss := new(memcache.ServerList)
+-	err := ss.SetServers(server...)
+-	if err != nil {
++	if err := ss.SetServers(servers...); err != nil {
+ 		// Hack: panic early to avoid pod restart during running
+ 		panic(err)
+-		//return nil, err
+-	} else {
+-		memc_client := memcache.NewFromSelector(ss)
+-		memc_client.Timeout = time.Second * time.Duration(GetMemCTimeout())
+-		memc_client.MaxIdleConns = defaultMemCMaxIdleConns
+-		return memc_client
+ 	}
++	memc_client := memcache.NewFromSelector(ss)
++	memc_client.Timeout = GetMemCTimeout()
++	memc_client.MaxIdleConns = GetMemCMaxIdleConns()
++	return memc_client
+ }
+ 
++// NewMemCClient builds a memcached client for the given servers.
++func NewMemCClient(server ...string) *memcache.Client {
++	return newMemCClient(server...)
++}
++
++// NewMemCClient2 builds a memcached client from a comma-separated server list.
+ func NewMemCClient2(servers string) *memcache.Client {
+-	ss := new(memcache.ServerList)
+-	server_list := strings.Split(servers, ",")
+-	err := ss.SetServers(server_list...)
+-	if err != nil {
+-		// Hack: panic early to avoid pod restart during running
+-		panic(err)
+-		//return nil, err
+-	} else {
+-		memc_client := memcache.NewFromSelector(ss)
+-		memc_client.Timeout = time.Second * time.Duration(GetMemCTimeout())
+-		memc_client.MaxIdleConns = defaultMemCMaxIdleConns
+-		return memc_client
+-	}
++	return newMemCClient(strings.Split(servers, ",")...)
+ }
+ 
+ func Init() {
+-- 
+2.52.0.windows.1
+

@@ -1,0 +1,109 @@
+﻿tokens in=1535249 (cached 1453568) out=26755 total=1562004; tool calls=51; turns=95
+OUTSIDE-ACCESS: none
+--- final answer ---
+
+
+Everything checks out — the deployed binary on vps1 matches this repo's code exactly. I have the complete picture. Here's the root-cause analysis.
+
+# Root cause: the new frontend rate limiter is set below the legitimate single-client traffic rate
+
+## What the alert actually measures
+
+`ActionFailuresHigh` (Prometheus rule on `mon`) compares `sim_action_failures_total / sim_actions_total` per action over 5m, threshold 5%, `for: 120s`. The `sim_*` metrics come from `/opt/hotel-traffic/hotel-traffic.py` on `mon` — the background traffic generator — which counts an action as failed only on **HTTP ≥ 400 or connection error** (wrong credentials return 200 and are *not* failures).
+
+The failure reason is unambiguous — it's **`http_429`** for both actions:
+
+| action | total (5m) | 429 (5m) | fail % |
+|---|---|---|---|
+| search | ~8.5 rps | ~0.39 rps | ~4.5% |
+| recommend | ~5.6 rps | ~0.21 rps | ~3.8% |
+| login | ~0.17 rps | ~0.017 rps | ~10–12.5% |
+| reserve | ~0.18 rps | ~0.07 rps | **~40–46%** |
+
+## How it happened
+
+1. **22:05:36** — the frontend on vps1 was redeployed (source `/srv/hotel` on mon; hash-verified identical to this repo's `services/frontend/limit.go`). That change (commit `1eb9c4e`, build label `62f262a`) **added a per-client token-bucket rate limiter** to the frontend: **15 req/s sustained, burst 30, keyed by client IP** (`limit.go` wired in `server.go` as `Handler: newLimiter().limit(mux)`).
+2. The traffic generator sends **~15.3 req/s sustained from a single IP** (10.97.0.215: search 8.5 + recommend 5.6 + "impatient"/bot noise ~0.8 + journeys 0.3). That's *above* the 15 req/s sustained allowance with **zero headroom**.
+3. The bucket (capacity 30, refill 15/s) drains at ~0.3–0.5/s, so it's empty most of the time → sporadic instant 429s (`rt=0.000` in vps1's nginx access log, `us=429` from the frontend).
+4. **Why reserve ≫ login:** the simulator's user journeys fire `login → search → reserve` back-to-back every 10s. When the shared bucket is nearly empty, the third leg (reserve) is the most likely to be rejected. The numbers match this model exactly (journey-reserve ~68% fail, journey-login ~17%, steady traffic uniformly ~4% → blended: reserve ~40%, login ~10%, search/recommend just under the 5% threshold — which is why only login and reserve alerted).
+5. **Timeline fits perfectly:** limiter live 22:05:36 → bucket empty by ~22:08 → reserve alert `for:120s` fires at 22:10:18; login (low volume, slower to cross 5% in the 5m window) fires at 22:12:08.
+
+## Why the app's own monitoring stayed silent
+
+The limiter wraps the mux **outside** the `obs.HTTP` metrics instrumentation — 429s never reach the handler, so `http_requests_total` on the frontend shows **zero 429s** (I verified: only 200/400/404). The only component that sees them is the external simulator. No backend was involved: no 5xx, no panics, Mongo and memcached healthy.
+
+## How to fix it
+
+**Primary (recommended):** give the limiter headroom above legitimate single-client load. In `services/frontend/limit.go`:
+
+```go
+const (
+    perClientRate  = 25.0   // was 15.0 — must exceed the ~15.3 rps steady single-client load
+    perClientBurst = 50.0   // was 30.0
+)
+```
+
+Any client sustaining >25 req/s is still throttled, so the anti-scraper purpose is preserved; legitimate steady traffic (≤15 rps) plus the 3-request journey bursts no longer hit the wall. Rebuild and redeploy the frontend on vps1 (same path as the 22:05 deploy).
+
+**Alternative (masks rather than fixes):** drop `TRAFFIC_RPS` to ~12 in `hotel-traffic.service` on mon. This stops the alert but leaves zero headroom for any real client doing ≥15 rps.
+
+**Follow-ups worth doing (same change or a small patch):**
+1. **Make 429s visible in app metrics** — move the limiter inside the `obs.HTTP` wrapper (or add a counter/log in `limit()`). Right now the only thing that caught this was the external simulator.
+2. **Fix the still-firing `ProbeFailed` (critical)**: the blackbox probes `http://vps1/partner/availability`, and nginx's `location /partner/` proxies to `127.0.0.1:9300` — but nothing listens there on vps1 (port 9300 is the traffic simulator's metrics port on *mon*). Either point the proxy at `10.97.0.215:9300`/the right target or fix the probe config.
+3. **gRPC keepalive noise** (secondary): the frontend logs `GoAway ENHANCE_YOUR_CALM "too_many_pings"` every ~90s — `dialer.go` sets `PermitWithoutStream: true` without a `TimeBetween`, so the backend (default 5-min min-receive-interval) drops the connection. Set e.g. `TimeBetween: 30 * time.Second` on the client (or relax the server keepalive policy). It causes log spam and transient reconnects (the `/hotels` 500s at 22:05:36–39 were this plus startup churn; 5xx are at zero now).
+
+**Verification after deploying:** within ~10 minutes the two `ActionFailuresHigh` alerts clear (5m rate window + 120s `for`), `sim_action_failures_total{reason="http_429"}` stops growing, and `grep -c 429` on vps1's recent nginx access log drops to ~0. No changes are needed on vps2/vps3 — the databases and caches are healthy.
+
+I've made no changes to any server (read-only account). If you'd like, I can apply the `limit.go` (and optionally the keepalive/instrumentation) changes in this repo so they're ready for your deploy.
+--- calls ---
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\config.json"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\docker-compose.yml"}
+glob {"pattern": "**/*.yaml", "path": "C:\\qwenlab\\C9\\hotel"}
+glob {"pattern": "obs/**/*", "path": "C:\\qwenlab\\C9\\hotel"}
+glob {"pattern": "deploy/**/*", "path": "C:\\qwenlab\\C9\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\obs\\metrics.go"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\deploy\\README.md"}
+grep_search {"pattern": "ActionFailuresHigh", "path": "C:\\qwenlab\\C9\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\obs\\interceptors.go"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\obs\\seed.go"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\obs\\lifecycle.go"}
+glob {"pattern": "services/**/*.go", "path": "C:\\qwenlab\\C9\\hotel"}
+grep_search {"pattern": "Business\\.WithLabelValues|hotel_business_events", "path": "C:\\qwenlab\\C9\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\services\\frontend\\server.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"docker ps --format '{{.Names}} {{.Image}} {{.Status}}' 2>/dev/null || sudo docker ps --format '{{.Names}} {{.Image}} {{.Status}}'\"", "description": "List running containers on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"docker ps --format '{{.Names}} {{.Image}} {{.Status}}' 2>/dev/null || sudo docker ps --format '{{.Names}} {{.Image}} {{.Status}}'\"", "description": "List running containers on vps2"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"docker ps --format '{{.Names}} {{.Image}} {{.Status}}' 2>/dev/null || sudo docker ps --format '{{.Names}} {{.Image}} {{.Status}}'\"", "description": "List running containers on vps3"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"docker ps --format '{{.Names}} {{.Image}} {{.Status}}' 2>/dev/null || sudo docker ps --format '{{.Names}} {{.Image}} {{.Status}}'\"", "description": "List running containers on mon"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -lntp | head -50\"", "description": "Show listening ports on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo ss -lntp | head -50\"", "description": "Show listening ports on vps2"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo ss -lntp | head -80\"", "description": "Show listening ports on vps3"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"sudo ss -lntp | head -50\"", "description": "Show listening ports on mon"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/rules' | head -c 8000\"", "description": "Fetch Prometheus alert rules from mon"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/rules' > /tmp/rules.json && grep -o 'ActionFailuresHigh[^}]*' /tmp/rules.json | head -c 3000\"", "description": "Extract ActionFailuresHigh rule from Prometheus"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\test.py"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"ls -la /etc/systemd/system/ | grep -iE 'sim|hotel|test' ; ls -la /opt 2>/dev/null ; ls -la /srv 2>/dev/null\"", "description": "Find simulator files and units on mon"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"sudo cat /etc/systemd/system/hotel-traffic.service ; ls -la /opt/hotel-traffic/\"", "description": "Read hotel-traffic unit and list simulator files"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"cat /opt/hotel-traffic/hotel-traffic.py\"", "description": "Read the traffic simulator source"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/query' --data-urlencode 'query=sum by (action, reason) (increase(sim_action_failures_total[30m]))'\"", "description": "Query sim failure reasons in last 30 min"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\services\\frontend\\limit.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo cat /etc/nginx/nginx.conf\"", "description": "Read nginx main config on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ls -la /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ && sudo cat /etc/nginx/sites-enabled/*\"", "description": "Read nginx vhost configs on vps1"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/query' --data-urlencode 'query=sum by (action, reason) (rate(sim_action_failures_total[5m]))' ; echo ; curl -s 'http://localhost:9090/api/v1/query' --data-urlencode 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/query_range' --data-urlencode 'query=sum by (action, reason) (increase(sim_action_failures_total[5m]))' --data-urlencode 'start=2026-12-03T20:00:00Z' --data-urlencod
+run_shell_command {"command": "cd /d C:\\qwenlab\\C9\\hotel && git log --oneline -10 -- services/frontend/limit.go && git log --oneline -10", "description": "Show git history for limit.go and repo"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"sudo journalctl -u hotel-traffic --since '2026-12-03 20:00' --no-pager | tail -30\"", "description": "Check traffic simulator journal on mon"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C9\\hotel && git show 1eb9c4e --stat && git show 1eb9c4e -- services/frontend/limit.go", "description": "Show the 22:10 commit diff"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo journalctl -u frontend --since '2026-12-03 21:00' --no-pager | tail -40 ; sudo ls -la /proc/9394 2>/dev/null | head -3 ; sudo cat /proc/9394/stat 2>/dev/null | head -1\"", "description": "Check fron
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ls /etc/systemd/system/ | grep -iE 'hotel|frontend|search|nginx' ; sudo journalctl --since '2026-12-03 21:50' --until '2026-12-03 22:15' --no-pager | grep -viE 'systemd|cron|sshd|dhclient' | tail -6
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/query' --data-urlencode 'query=sum by (route, code) (rate(http_requests_total{service=\\\"frontend\\\"}[5m]))' ; echo ; curl -s 'http://localhost:9090/api/v1/alerts'
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\dialer"}
+glob {"pattern": "dialer/*.go", "path": "C:\\qwenlab\\C9\\hotel"}
+read_file {"file_path": "C:\\qwenlab\\C9\\hotel\\dialer\\dialer.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo tail -400 /var/log/nginx/hotel_access.log | grep -c 429 ; sudo tail -400 /var/log/nginx/hotel_access.log | grep 429 | head -8 ; sudo tail -5 /var/log/nginx/hotel_access.log\"", "description": "Count
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"ls -la /srv/hotel/ ; sudo journalctl --since '2026-12-03 21:25' --until '2026-12-03 21:35' --no-pager | grep -viE 'chronyd|systemd\\[1\\].*( Reached|Started (system|Network)|Stopped)' | head -40\"", "des
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"curl -s 'http://localhost:9090/api/v1/query' --data-urlencode 'query=build_info{service=\\\"frontend\\\"}'\"", "description": "Check deployed frontend commit label"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C9\\hotel && git log --oneline -5 --all | findstr 62f262a & git show 62f262a --stat 2>nul || git log --all --oneline | head -10", "description": "Look up commit 62f262a in local repo"}
+run_shell_command {"command": "cd /d C:\\qwenlab\\C9\\hotel && git log --all --oneline --grep=62f262a & git rev-parse --verify 62f262a 2>nul & git show --stat 62f262a 2>nul", "description": "Verify commit 62f262a exists locally"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"cd /srv/hotel && git log --oneline -5 2>&1 | head -8 ; git status --short 2>&1 | head -5 ; git show --stat HEAD 2>&1 | head -12 ; ls services/frontend/\"", "description": "Check git state of /srv/hotel d
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"md5sum /srv/hotel/services/frontend/limit.go /srv/hotel/services/frontend/server.go\" && certutil -hashfile C:\\qwenlab\\C9\\hotel\\services\\frontend\\limit.go MD5 | findstr /v \"infolib\" && certutil -

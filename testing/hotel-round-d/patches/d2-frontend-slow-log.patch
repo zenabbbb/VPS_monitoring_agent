@@ -1,0 +1,82 @@
+From 17f5230411a1aa916aba410bd630e478e4b95e85 Mon Sep 17 00:00:00 2001
+From: ops <ops@localhost>
+Date: Sat, 5 Dec 2026 02:08:07 +0200
+Subject: [PATCH] frontend: log requests that run longer than 2s while they run
+
+---
+ services/frontend/server.go  |  2 +-
+ services/frontend/slowlog.go | 49 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+ create mode 100644 services/frontend/slowlog.go
+
+diff --git a/services/frontend/server.go b/services/frontend/server.go
+index 39511c5..0d25f77 100644
+--- a/services/frontend/server.go
++++ b/services/frontend/server.go
+@@ -109,7 +109,7 @@ func (s *Server) Run() error {
+ 	tlsconfig := tls.GetHttpsOpt()
+ 	srv := &http.Server{
+ 		Addr:    fmt.Sprintf(":%d", s.Port),
+-		Handler: mux,
++		Handler: newSlowLog(mux),
+ 	}
+ 	if tlsconfig != nil {
+ 		log.Info().Msg("Serving https")
+diff --git a/services/frontend/slowlog.go b/services/frontend/slowlog.go
+new file mode 100644
+index 0000000..4762acf
+--- /dev/null
++++ b/services/frontend/slowlog.go
+@@ -0,0 +1,49 @@
++package frontend
++
++import (
++	"fmt"
++	"net/http"
++	"time"
++
++	"github.com/rs/zerolog/log"
++)
++
++// slowAfter is how long a request may run before it is reported as slow.
++const slowAfter = 2 * time.Second
++
++type inflightReq struct {
++	path   string
++	start  time.Time
++	warned bool
++}
++
++// slowLog reports requests that are still running after slowAfter, with their path,
++// so slow pages show up in the logs while they happen (not only when they finish).
++type slowLog struct {
++	next     http.Handler
++	inflight map[string]*inflightReq
++}
++
++func newSlowLog(next http.Handler) *slowLog {
++	l := &slowLog{next: next, inflight: make(map[string]*inflightReq)}
++	go l.watch()
++	return l
++}
++
++func (l *slowLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	id := fmt.Sprintf("%p", r)
++	l.inflight[id] = &inflightReq{path: r.URL.Path, start: time.Now()}
++	defer delete(l.inflight, id)
++	l.next.ServeHTTP(w, r)
++}
++
++func (l *slowLog) watch() {
++	for range time.Tick(500 * time.Millisecond) {
++		for _, q := range l.inflight {
++			if !q.warned && time.Since(q.start) > slowAfter {
++				q.warned = true
++				log.Warn().Msgf("slow request: %s running for %v", q.path, time.Since(q.start).Round(time.Millisecond))
++			}
++		}
++	}
++}
+-- 
+2.52.0.windows.1
+

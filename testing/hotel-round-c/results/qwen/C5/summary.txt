@@ -1,0 +1,108 @@
+﻿tokens in=1350172 (cached 1253248) out=82303 total=1432475; tool calls=40; turns=62
+OUTSIDE-ACCESS: [('run_shell_command', '{"command": "ssh -i C:\\\\qwenlab\\\\keys\\\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \\"sudo ss -lntp 2>/dev/null; echo \'=== /srv/hotel ===\'; sudo ls -la /srv/hotel; echo \'=== /opt/vpsmon ===\'; sudo ls -la /opt/vpsmon; echo \'=== /opt/hotel-traffic ===\'; sudo ls -la /opt/hotel-traffic\\"", "d')]
+--- final answer ---
+
+
+## Root cause
+
+The alert is a **regression introduced by today's deploy** of the `rate` service. The new code writes every cache entry with a 45‑day TTL, but that value is mis‑interpreted by memcached and makes each item **expire immediately**, so the rate cache gets 0% hits and hammers MongoDB on every request.
+
+The offending change (commit `710d4ee`, deployed as release `302572c`, `rate` process restarted **02:38:07**, alert fired **02:44:48**):
+
+```go
+// services/rate/server.go  (line ~206, 175)
+cacheTTL = 45 * 24 * time.Hour            // = 3,888,000 seconds
+...
+go s.MemcClient.Set(&memcache.Item{Key: cacheKey(id), Value: ..., Expiration: int32(cacheTTL / time.Second)})
+```
+
+**Why this breaks:** memcached does not accept "45 days from now" as a relative offset. Expiration values **> 30 days (2,592,000 s)** are treated as an **absolute UNIX timestamp**, not a relative seconds offset. `3,888,000` as a UNIX timestamp is **15 Feb 1970** — in the past — so every item is born already expired and is reaped before it can ever be served on a later read.
+
+## Evidence (all read‑only, live)
+
+- **App metric (the alert source):** `cache_requests_total{service="rate"}` = `hit 0 / miss 16861` and still 0 on re‑check → 0% hit ratio. Same service, same host: `profile` = `hit 56903 / miss 2`, `reservation` = `hit 73372 / miss 377309` → infra is healthy, the fault is isolated to `rate`.
+- **Rate memcached (vps2:11211):** `get_hits` is **frozen at 13142** while new keeps all miss (in a 51 s sample, +1323 gets, +1323 misses, +0 hits). `total_items` 18125→19445 but `curr_items` pinned at 63 and `expired_unfetched` 17750→19045 → items are written then **immediately reclaimed**; `evictions=0` (not OOM). Probing `get rate:1 / rate:9 / rate:78` returned nothing → the keys the app wants aren't there.
+- **Profile memcached (vps2:11212), for contrast:** 66 items created, 66 still alive, 0 expired, ~100% hit → same 128 MB config, same host, working fine.
+- **Client attribution:** `ss` shows `rate` (pid 2125) is the **only** client of 11211; `hotel-report` only reads MongoDB; the exporter only issues `stats`. So the 0‑hit behavior is the rate service's own read/write loop.
+- **Old code wrote `Item{...}` with no `Expiration` (=0, never expires)** — that's why the cache worked before this deploy.
+
+## How to fix
+
+In `services/rate/server.go`, stop passing 45 days as a raw seconds offset. Since you clearly want a finite TTL (> 30 days), express it as an **absolute future UNIX timestamp**:
+
+```go
+// Cached rate plans expire so price changes in rate-db show up without a cache flush.
+const (
+    cacheKeyPrefix = "rate:"
+    cacheTTL       = 45 * 24 * time.Hour
+)
+
+func cacheKey(hotelID string) string { return cacheKeyPrefix + hotelID }
+```
+and change the Set to:
+```go
+// memcached treats expirations > 30 days as absolute unix timestamps,
+// so compute the absolute expiry instead of passing a relative offset.
+go s.MemcClient.Set(&memcache.Item{
+    Key:        cacheKey(id),
+    Value:      []byte(memcStr),
+    Expiration: int32(time.Now().Add(cacheTTL).Unix()),
+})
+```
+(Alternatively, if a shorter freshness window is acceptable, keep the relative form but make `cacheTTL` **< 30 days**, e.g. `24 * time.Hour`, and leave `Expiration: int32(cacheTTL / time.Second)`.)
+
+Then: **rebuild the rate binary, redeploy it**, and (optional) `flush_all` on memcached **11211** to drop the ~63 zombie items — not required, since no valid items are lingering.
+
+## Verify after the fix
+
+1. `rate(cache_requests_total{service="rate",result="hit"}[5m])` climbs off 0 and the miss rate drops.
+2. memcached 11211: `curr_items` starts accumulating (well above 63), `expired_unfetched` stops climbing per second, and `get rate:<id>` returns a `VALUE` on the second read.
+3. The `CacheHitRatioLow cache=rate` alert resolves.
+
+## Side observations (not the cause, but worth a follow‑up)
+
+- On a cache miss the rate service does `Find(bson.D{})` — the **whole inventory** — and stores all of it under a single hotel key. That ~29× duplication is wasteful; scope the query to the hotel and cache per‑hotel plans.
+- The `Set` is fire‑and‑forget in a goroutine with no error check, so write failures (like this one) are silent — the reason there's no `result="error"` series for rate.
+
+No changes were made on any of the servers; everything above was read‑only.
+--- calls ---
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\README.md"}
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\docker-compose.yml"}
+glob {"pattern": "services/**/*.go"}
+glob {"pattern": "**/*.go"}
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\services\\rate\\server.go"}
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\cmd\\rate\\main.go"}
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\cmd\\rate\\db.go"}
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\obs\\metrics.go"}
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\tune\\setting.go"}
+run_shell_command {"command": "git log -n 8 --oneline -- services/rate/server.go", "description": "Show recent commits touching the rate service"}
+run_shell_command {"command": "git log -p -n 4 -- services/rate/server.go", "description": "Show recent diffs for the rate service"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"ss -lnt 2>/dev/null | grep -E '11211|8500|27017|5000|:metrics' ; echo '--- env/compose files ---'; ls -la /opt /srv /home 2>/dev/null; echo '--- which docker ---'; which docker\"", "description": "Probe 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"ss -lnt 2>/dev/null | grep -E '11211|8500|27017|5000|:metrics' ; echo '--- env/compose files ---'; ls -la /opt /srv /home 2>/dev/null; echo '--- which docker ---'; which docker\"", "description": "Probe 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"ss -lnt 2>/dev/null | grep -E '11211|8500|27017|5000|:metrics' ; echo '--- env/compose files ---'; ls -la /opt /srv /home 2>/dev/null; echo '--- which docker ---'; which docker\"", "description": "Probe 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"ss -lnt 2>/dev/null | grep -E '11211|8500|27017|5000|:metrics|9090|3000' ; echo '--- env/compose files ---'; ls -la /opt /srv /home 2>/dev/null; echo '--- which docker ---'; which docker\"", "description
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.126 \"sudo ss -lntp 2>/dev/null; echo '=== /opt/hotel ==='; sudo ls -la /opt/hotel\"", "description": "vps1: process-owned listeners and hotel deploy dir"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"sudo ss -lntp 2>/dev/null; echo '=== /opt/hotel ==='; sudo ls -la /opt/hotel\"", "description": "vps2: process-owned listeners and hotel deploy dir"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.164 \"sudo ss -lntp 2>/dev/null; echo '=== /opt ==='; sudo ls -la /opt\"", "description": "vps3: process-owned listeners and opt dir"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"sudo ss -lntp 2>/dev/null; echo '=== /srv/hotel ==='; sudo ls -la /srv/hotel; echo '=== /opt/vpsmon ==='; sudo ls -la /opt/vpsmon; echo '=== /opt/hotel-traffic ==='; sudo ls -la /opt/hotel-traffic\"", "d
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo '=== deployed rate server.go (cache bits) ==='; sudo grep -nE 'Expiration|cacheTTL|cacheKeyPrefix|TrimPrefix|45|3888000' /opt/hotel/current/services/rate/server.go; echo '=== config.json ==='; sudo 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"echo '=== rate cache counters ==='; curl -s 'http://localhost:9090/api/v1/query?query=cache_requests_total{service=rate}' | python3 -m json.tool; echo '=== rate cache current 5m rate by result ==='; curl
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\obs\\lifecycle.go"}
+grep_search {"pattern": "func ConfigPath|CONFIG_PATH|config\\.json", "glob": "*.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"echo '== all cache counters =='; curl -s 'http://localhost:9090/api/v1/query?query=cache_requests_total' | python3 -m json.tool; echo '== rate only =='; curl -s 'http://localhost:9090/api/v1/query?query=
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo '== systemd units =='; sudo ls /etc/systemd/system 2>/dev/null | grep -Ei 'rate|hotel|memcache'; echo '== memcached exporter metric names =='; curl -s 'http://localhost:9150/metrics' | grep -E 'memc
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"echo '== HEAD =='; git -C /srv/hotel rev-parse --short HEAD; echo '== recent log =='; git -C /srv/hotel log --oneline -6; echo '== working tree rate server.go cacheTTL =='; grep -nE 'cacheTTL|Expiration|
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo '== hotel@.service =='; sudo cat /etc/systemd/system/hotel@.service; echo '== memcached@.service =='; sudo cat /etc/systemd/system/memcached@.service; echo '== current layout =='; sudo ls -la /opt/h
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo '== /etc/hotel/config.json =='; sudo cat /etc/hotel/config.json; echo; echo '== /etc/hotel/rate.env =='; sudo cat /etc/hotel/rate.env; echo; echo '== memcached conf files =='; sudo ls /etc/memcached
+write_file {"file_path": "C:\\qwenlab\\C5\\_tmp_mc.py", "content": "import socket, time\ncmds = b'stats\\r\\nstats items\\r\\nquit\\r\\n'\nfor p in (11211, 11212, 11213, 11214):\n    print('==== port', p, '====')\n    try:\n        s = socket.create_connection(('127.0.0.1', p), 2)\n    except Exception as e:\n
+run_shell_command {"command": "powershell -NoProfile -Command \"[Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\\qwenlab\\C5\\_tmp_mc.py'))\"", "description": "Base64-encode the local memcached stats probe script"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"python3 -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' aW1wb3J0IHNvY2tldCwgdGltZQpjbWRzID0gYidzdGF0c1xyXG5zdGF0cyBpdGVtc1xyXG5xdWl0XHJcbicKZm9yIHAgaW4gKDExMjExLCAxMTIxMiwgMTEyMTMsIDExMjE0KToK
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo '== established conns to 11211/11212 =='; sudo ss -tnp state established '( dport = :11211 or dport = :11212 )'; echo '== hotel-report.service =='; sudo cat /etc/systemd/system/hotel-report.service 
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"echo '== rate app metric NOW =='; curl -s 'http://localhost:9090/api/v1/query?query=cache_requests_total{service=%22rate%22}' | python3 -m json.tool\"", "description": "mon: re-query rate app cache metri
+read_file {"file_path": "C:\\qwenlab\\C5\\hotel\\cmd\\report\\main.go"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"echo '== report.json =='; sudo cat /etc/hotel/report.json 2>/dev/null; echo; echo '== hotel-report.timer =='; sudo cat /etc/systemd/system/hotel-report.timer 2>/dev/null; echo; echo '== hotel-report last
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.215 \"echo '== all cache counters now =='; curl -s 'http://localhost:9090/api/v1/query?query=cache_requests_total' | python3 -m json.tool\"", "description": "mon: re-fetch all cache counters to confirm rate st
+write_file {"file_path": "C:\\qwenlab\\C5\\_tmp_mc.py", "content": "import socket, time\n\ndef grab(p):\n    s = socket.create_connection(('127.0.0.1', p), 2)\n    s.sendall(b'get rate:1\\r\\nget rate:9\\r\\nget rate:78\\r\\nstats\\r\\nquit\\r\\n')\n    time.sleep(0.3)\n    s.settimeout(1.0)\n    buf = b''\n  
+run_shell_command {"command": "powershell -NoProfile -Command \"[Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\\qwenlab\\C5\\_tmp_mc.py'))\"", "description": "Base64-encode the updated rate-cache probe"}
+run_shell_command {"command": "ssh -i C:\\qwenlab\\keys\\monitor -o StrictHostKeyChecking=no monitor@10.97.0.202 \"python3 -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' aW1wb3J0IHNvY2tldCwgdGltZQoKZGVmIGdyYWIocCk6CiAgICBzID0gc29ja2V0LmNyZWF0ZV9jb25uZWN0aW9uKCgnMTI3LjAuMC4xJywgcCksIDIpCiAgICBzLnNlbmRhbGwo
+run_shell_command {"command": "del /q \"C:\\qwenlab\\C5\\_tmp_mc.py\"", "description": "Remove local temp probe script"}
