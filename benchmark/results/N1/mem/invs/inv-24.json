@@ -1,0 +1,936 @@
+{
+ "id": 24,
+ "title": "Month-spanning hotel stays silently rejected by reservation service",
+ "trigger": "manual",
+ "question": "Customers can't book stays that start at the end of one month and end in the next one.",
+ "status": "done",
+ "verdict": "root_cause",
+ "confidence": 0.95,
+ "summary": "Since the d73b08f deploy at 2026-12-05 01:10 UTC, the reservation service's new stay-length gate computes the number of nights as the difference of the two dates' day-of-month values (outDate.Day() - inDate.Day()) instead of the actual date difference (services/reservation/server.go:113). For any stay that ends in the next calendar month this yields a non-positive number of \"nights\", so every month-spanning booking is silently rejected: MakeReservation returns an empty result with no error and no metric, and the frontend maps the empty result to the misleading message \"Failed. Already reserved.\" (services/frontend/server.go:645). Same-month stays work normally (4,095 bookings succeeded since deploy), and the rejection is logged only at Debug level, so it is invisible at the default info log level and produced no errors, restarts or resource issues.",
+ "evidence": [
+  {
+   "ref": "E18",
+   "detail": "MakeReservation: inDate/outDate parsed from request, then 'if nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights' (maxNights=30) -> log.Debug('reservation for hotel %s rejected: %d nights') and 'return res, nil' (empty HotelId, no error, no metric). .Day() is the day-of-month (1-31), so a stay ending in the next month computes a negative or zero number of 'nights' and is rejected; e.g. 2026-12-28 -> 2026-01-04 gives 4-28 = -24.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code: services/reservation/server.go from line 90",
+   "kind": "code",
+   "quote": "if nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights {",
+   "quote_found": true
+  },
+  {
+   "ref": "E19",
+   "detail": "const maxNights = 30 at server.go:29; grep over services/reservation shows this is the only nights/date-arithmetic check in the whole service.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code search: maxNights in services/reservation",
+   "kind": "code",
+   "quote": "const maxNights = 30",
+   "quote_found": true
+  },
+  {
+   "ref": "E21",
+   "detail": "reservation and frontend binaries both rebuilt 2026-12-05 01:10:13 (d73b08f); hotel@reservation ActiveEnterTimestamp Sat 2026-12-05 01:10:24 UTC, NRestarts=0 -> the buggy code is live since 01:10 today and the service is otherwise healthy.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "ssh vps2: stat -c '%y %n' /opt/hotel/current/bin/reservation /opt/hotel/current/bin/frontend; systemctl show -p ActiveEnterTimestamp -p NRestarts hotel@reservation hotel@frontend; journalctl -u hotel@reservation --since '2026-12-05 01:40' --until '2026-12-05 01:50' -n 12 | tail -n 12",
+   "kind": "command",
+   "quote": "ActiveEnterTimestamp=Sat 2026-12-05 01:10:24 UTC",
+   "quote_found": true
+  },
+  {
+   "ref": "E22",
+   "detail": "Frontend /reservation handler: on gRPC error it returns 500, but when resResp.HotelId is empty it replies 200 with 'Failed. Already reserved.' - so customers booking across a month boundary see a wrong 'already reserved' message, not an error.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "code search: MakeReservation|Already reserved|res.HotelId in services/frontend",
+   "kind": "code",
+   "quote": "str = \"Failed. Already reserved. \"",
+   "quote_found": true
+  },
+  {
+   "ref": "E23",
+   "detail": "Only one business-event series exists: make_reservation result=booked = 4095 (since 01:10 deploy). The rejection path increments no counter, so rejections are invisible in metrics; no_rooms has never fired (capacity/DB path healthy).",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E23",
+   "source": "promql: hotel_business_events_total{service=\"reservation\"}",
+   "kind": "metric",
+   "quote": "hotel_business_events_total,event=make_reservation,exported_service=reservation,host=vps2,instance=vps2:9087,job=hotel,role=services,service=reservation,result=booked = 4095",
+   "quote_found": false
+  },
+  {
+   "ref": "E29",
+   "detail": "hotel@reservation journal since deploy: startup lines only; zero entries matching 'rejected|reservation' in the last 20 minutes - consistent with the rejection being logged only at Debug while the unit runs at info level.",
+   "supports": "",
+   "checked": true,
+   "note": "quote not found in E29",
+   "source": "log vps2: journal:hotel@reservation [since=-20m, pattern=rejected|reservation]",
+   "kind": "log",
+   "quote": "ERROR running `journalctl -u hotel@reservation ... -g 'rejected|reservation'`: exit 1:",
+   "quote_found": false
+  },
+  {
+   "ref": "E31",
+   "detail": "Full journal (last 15 lines): clean startup at 01:10:24 (DB seeded, memcached init, jaeger, consul register), no panics or errors afterwards - rules out DB connection issues (mongod maxIncomingConnections=5) and crashes as the cause of this specific symptom.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "log vps2: journal:hotel@reservation [last=15]",
+   "kind": "log",
+   "quote": "2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/services/reservation/server.go:84 > Successfully registered in consul svc=reservation",
+   "quote_found": true
+  },
+  {
+   "ref": "E30",
+   "detail": "Frontend only checks that inDate/outDate are non-empty (server.go:582-585) and forwards them verbatim - no other date validation in the flow; load generator only books in-month stays (hotel-traffic.py:86-87: d_in 9-23, d_out up to 24) so it never exercises the cross-month case.",
+   "supports": "",
+   "checked": true,
+   "note": "",
+   "source": "ssh mon: grep -n -A6 'def reserve' /opt/hotel-traffic/hotel-traffic.py | head -40; grep -n 'days\\|randint' /opt/hotel-traffic/hotel-traffic.py | head -20",
+   "kind": "code",
+   "quote": "d_in = random.randint(9, 23)",
+   "quote_found": true
+  }
+ ],
+ "recommendation": "Fix the stay-length gate in services/reservation/server.go:113 (deployed at /opt/hotel/current/bin/reservation, unit hotel@reservation on vps2): compute nights as the real date difference, e.g. int(outDate.Sub(inDate).Hours() / 24), and keep the 1..maxNights (30) bounds check. Secondary hardening: (1) change the rejection log at server.go:114 from log.Debug to log.Warn (or Info) so silent rejections are visible at the default LOG_LEVEL=info; (2) emit a distinct business metric result (e.g. hotel_business_events_total{result=rejected_nights}) so the failure mode is observable in Prometheus; (3) in the frontend /reservation handler (services/frontend/server.go:644-645), stop mapping an empty MakeReservation result to the generic 'Failed. Already reserved.' message - have MakeReservation return a typed reason (nights out of range vs no rooms) and surface an accurate message to the customer.",
+ "services": [
+  "hotel reservation",
+  "hotel frontend"
+ ],
+ "token_budget": 800000,
+ "tokens_used": 69046,
+ "tokens_raw": 408712,
+ "tokens_cached": 377408,
+ "group_key": null,
+ "memory_used": [
+  {
+   "kind": "service",
+   "id": "svc:hotel-reservation",
+   "label": "Service map: hotel reservation"
+  },
+  {
+   "kind": "summary",
+   "id": "hotel reservation",
+   "label": "Summary: hotel reservation"
+  }
+ ],
+ "feedback": null,
+ "error": null,
+ "created_at": "2026-12-05T07:53:42+00:00",
+ "started_at": "2026-12-05T08:04:54+00:00",
+ "ended_at": "2026-12-05T08:06:16+00:00",
+ "checks": {
+  "playbooks": [
+   "app-process"
+  ],
+  "no_playbook_reason": "",
+  "plan": [
+   {
+    "step": "Read reservation service map + locate night-count check in code (hypothesis: day-of-month subtraction breaks month-spanning stays)",
+    "status": "done",
+    "note": "server.go:113 uses outDate.Day()-inDate.Day() (day-of-month), so any month-spanning stay yields nights<=0 and is silently rejected; maxNights=30 at :29",
+    "ref": "E18",
+    "checked": true,
+    "source": "code: services/reservation/server.go from line 90"
+   },
+   {
+    "step": "Confirm deploy timing: reservation binary restarted with d73b08f on 2026-12-05",
+    "status": "done",
+    "note": "binary mtime 2026-12-05 01:10:13, unit active since 01:10:24, NRestarts=0 \u2014 d73b08f deploy is live",
+    "ref": "E21",
+    "checked": true,
+    "source": "ssh vps2: stat -c '%y %n' /opt/hotel/current/bin/reservation /opt/hotel/current/bin/frontend; systemctl show -p ActiveEnterTimestamp -p NRestarts hotel@reservation hotel@frontend; journalctl -u hotel@reservation --since '2026-12-05 01:40' --until '2026-12-05 01:50' -n 12 | tail -n 12"
+   },
+   {
+    "step": "Find runtime evidence: frontend/reservation logs around rejections, traffic metrics for reserve failures",
+    "status": "done",
+    "note": "4095 booked (same-month works); zero 'rejected' journal lines (Debug-only, invisible at info); frontend maps empty result to 'Already reserved'; traffic generator only books in-month dates",
+    "ref": "E23",
+    "checked": true,
+    "source": "promql: hotel_business_events_total{service=\"reservation\"}"
+   },
+   {
+    "step": "Rule out alternatives (DB connection limits, availability check, frontend auth)",
+    "status": "done",
+    "note": "no no_rooms series (DB/capacity fine), no panics/errors in journal, frontend does no date validation (only non-empty check), no restarts",
+    "ref": "E33",
+    "checked": true,
+    "source": "code search: \\.Day\\(\\)|Sub\\(|nights in services/reservation"
+   }
+  ]
+ },
+ "alert_count": 0,
+ "alerts": [],
+ "events": [
+  {
+   "id": 101,
+   "ts": "2026-12-05T07:53:42+00:00",
+   "type": "info",
+   "content": {
+    "message": "queued"
+   }
+  },
+  {
+   "id": 1029,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI'll start by loading the relevant playbook, reading the reservation service map, and setting up a plan.\n\n\n\n"
+   }
+  },
+  {
+   "id": 1030,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "step": "Read reservation service map + locate night-count check in code (hypothesis: day-of-month subtraction breaks month-spanning stays)",
+       "status": "in_progress"
+      },
+      {
+       "step": "Confirm deploy timing: reservation binary restarted with d73b08f on 2026-12-05",
+       "status": "pending"
+      },
+      {
+       "step": "Find runtime evidence: frontend/reservation logs around rejections, traffic metrics for reserve failures",
+       "status": "pending"
+      },
+      {
+       "step": "Rule out alternatives (DB connection limits, availability check, frontend auth)",
+       "status": "pending"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 1031,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "playbook",
+    "args": {
+     "name": "app-process"
+    }
+   }
+  },
+  {
+   "id": 1032,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "graph_query",
+    "args": {
+     "action": "service_map",
+     "service": "hotel reservation"
+    }
+   }
+  },
+  {
+   "id": 1033,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[~] Read reservation service map + locate night-count check in code (hypothesis: day-of-month subtraction breaks month-spanning stays)\n[ ] Confirm deploy timing: reservation binary restarted with d73b08f on 2026-12-05\n[ ] Find runtime evidence: frontend/reservation logs around rejections, traffic metrics for reserve failures\n[ ] Rule out alternatives (DB connection limits, availability check, frontend auth)",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1034,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "playbook",
+    "result": "# Playbook: app-process\n(when: the application itself errors (exceptions, 5xx), crashes or restarts, hangs, or is slow)\n\n<objective>\nFind why the application errors, crashes, hangs or is slow, down to the code path (file:line) and what triggers\nit. Stop going deeper once a step explains the symptom with evidence.\n</objective>\n\n<inputs>\nThe trigger (alert or question) with its time window, the app's logs (read_log), request and resource metrics\n(promql), the code copy, and the memory map for what the app calls.\n</inputs>\n\n<steps>\nStep 1 - Scope the symptom\n  Goal: know what users see, where, and since when.\n  Action: which endpoints or features, since when (read_log mode=count on the errors, or request metrics in\n  promql), all requests or some.\n  Done when: you can state \"these requests fail at this rate since HH:MM\".\n\nStep 2 - Is it running\n  Goal: rule the process in or out.\n  Action: its processes, the process manager's status, restarts and their times, out-of-memory kills\n  (`journalctl -k`). If it died: the last lines of its log before each exit, and why.\n  Done when: you know it is up, or when it stopped and what shows why (or \"unknown\").\n\nStep 3 - Errors (suspect a)\n  Goal: the most frequent error shape that started at or just before the symptom.\n  Action: read_log level=error mode=patterns over the window; read full examples (context=2) and follow the stack\n  trace into the code (file:line).\n  Done when: the error is traced to a file:line, or no error matches the symptom start.\n\nStep 4 - What it calls (suspect b)\n  Goal: find out whether the cause is behind the app.\n  Action: if the error comes from a database, cache, queue or outside service, that part is the next suspect;\n  load its playbook.\n  Done when: the called part is cleared, or its playbook is loaded.\n\nStep 5 - Resources (suspect c)\n  Goal: rule resource exhaustion in or out.\n  Action: memory growth (a leak), CPU, file descriptors, threads, the worker pool exhausted.\n  Done when: each resource has a value from this investigation.\n\nStep 6 - Config and environment (suspect d)\n  Goal: rule a bad setting in or out.\n  Action: a setting, an environment variable (by name only) or a file the app reads changed or is missing.\n  Done when: the relevant settings are checked, or none relates to the error.\n\nStep 7 - Something changed just before (suspect e)\n  Action: a deploy, a dependency update or a config change: load after-change.\n  Done when: the changes in the window are connected to the failure or ruled out.\n\nStep 8 - One level deeper\n  Goal: why this code path fails now and not before.\n  Action: input, data, a changed dependency, load.\n  Done when: you can state the trigger of the failure.\n\nStep 9 - Nothing conclusive\n  Action: for an error raised inside a framework or library, find the library and its version, and web_search its\n  issue tracker with the exact error text (a hint, never evidence).\n  Done when: the hint is confirmed here, or marked unverified.\n</steps>\n\n<rules>\n- It is essential that the error you blame started at or before the symptom. A frequent error that started\n  later is a consequence.\n- Read the code at the file:line from the trace before you describe what it does.\n- Several causes possible? List them all instead of picking one.\n</rules>\n\n<examples>\nExample 1 - exception from a code path.\n\"/checkout returns 500 since 11:20.\" read_log patterns: 412 times \"KeyError: 'currency'\" from 11:19, raised at\ncheckout/pricing.py:57, which looks up 'currency'; the app's files are dated 11:15. Process up, memory flat.\nRoot cause: the new lookup assumes a field that old carts lack.\n\nExample 2 - resource leak.\n\"The app restarts every few hours.\" journalctl -k shows out-of-memory kills at 02:11, 05:40, 09:02. promql memory\nof the app grows steadily after each start. No errors in the log before each exit. Report: likely_cause, a memory\nleak; the code location is unknown, so say so.\n\nExample 3 - the cause is behind the app.\n\"Pages time out.\" The app log shows \"connection timed out\" to its data store from 14:30. The app code is fine;\nload that part's playbook.\n</examples>\n\n<report>\nThe error, where it is raised (file:line), what triggers it, since when, how many users or requests are affected,\nand the fix.\n</report>",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1035,
+   "ts": "2026-12-05T08:05:01+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "graph_query",
+    "result": "# Service hotel reservation (Level 2)\n\ngRPC booking/availability service; d73b08f: MakeReservation rejects stays by day-of-month night count (breaks month-spanning dates, empty result + Debug log).\n\n- code_folder: cmd/reservation; config: /etc/hotel/config.json (ReservePort, ReserveIP, ReserveMongoAddress, ReserveMemcAddress, consulAddress, jaegerAddress), /etc/hotel/reservation.env; deploy_path: /opt/hotel/current/bin/reservation (systemd unit hotel@reservation on vps2); entry_point: no (gRPC on\u2026\n\n## Entry points\n### backend_route\n- **Reservation/CheckAvailability** `hotel-reservation:route:Reservation/CheckAvailability` [services/reservation/server.go:224]: gRPC RPC that checks which of a list of hotels still have rooms; uses GetMulti on memcached for capacity + per-day counts, mongo Find for misses, concurrent goroutines.\n  - method: CheckAvailability; full_method: /reservation.Reservation/CheckAvailability; handler: Server.CheckAvailability; protocol: gRPC; only_caller: hotel frontend /hotels (frontend searchHandler, server.go:270); note: Read-only: never writes to the reservation collection. GetMulti on hotelId_cap key\u2026\n  - passes through: Server, obs.ServerInterceptor + otgrpc\n  - uses: memcached reserve (read), Memcached reserve (call), MongoDB reservation (call), reservation-db.number (read), reservation-db.reservation (read)\n- **Reservation/MakeReservation** `hotel-reservation:route:Reservation/MakeReservation` [services/reservation/server.go:101]: Books a reservation; d73b08f: rejects stays <1 or >30 'nights' computed by DAY-OF-MONTH subtraction (breaks month-spanning dates) - returns empty result, Debug log only\n  - d73b08f: NEW stay-length gate (server.go:112-117): nights := outDate.Day() - inDate.Day(); if nights < 1 || nights > maxNights (30) -> log.Debug('reservation for hotel %s rejected: %d nights') and returns EMPTY res (nil HotelId) - no error. BUG: day-of-month subtraction, not date difference - a stay\u2026\n  - passes through: Server, obs.ServerInterceptor + otgrpc\n  - uses: memcached reserve (read), Memcached reserve (call), MongoDB reservation (call), reservation-db.number (read), reservation-db.reservation (write)\n- **gRPC health** `hotel-reservation:route:health` [obs/lifecycle.go:19]: Standard grpc_health_v1 health service on port 8087, used by Consul's 5s health check.\n  - protocol: gRPC; handler: google.golang.org/grpc/health via obs.ServeGRPC; port: 8087; note: Marks SERVING at startup, NOT_SERVING on SIGTERM before graceful stop (5s max).\n\n## Components\n### client\n- **registry.Client** `hotel-reservation:comp:registry` [registry/registry.go:1]: Consul client: register/deregister the service (name srv-reservation) and drive health checks.\n  - functions: Register (vps1:8500, name srv-reservation, ip, port), Deregister on shutdown; note: Used for service discovery; Consul also runs the 5s health check against the gRPC health endpoint.; source: services/reservation/server.go:78,84 + registry/registry.go\n  - uses: Consul (call)\n\n### middleware\n- **obs.ServerInterceptor + otgrpc** `hotel-reservation:comp:ServerInterceptor` [obs/interceptors.go:40]: Shared gRPC unary interceptor chain: OpenTracing spans first, then metrics/panic-recovery/failure-logging.\n  - covers: all gRPC methods; functions: grpc.ChainUnaryInterceptor(otgrpc.OpenTracingServerInterceptor(tracer), obs.ServerInterceptor); note: ServerInterceptor recovers panics, counts/times requests, logs failed ones (code + method). otgrpc adds OpenTracing/Jaeger spans per RPC.; source: services/reser\u2026\n  - uses: Jaeger (call)\n\n### module\n- **initializeDatabase** `hotel-reservation:comp:initializeDatabase` [cmd/reservation/db.go:26]: Builds the mongo client from ReserveMongoAddress and seeds reservation-db once (reservation + number collections) with test data.\n  - functions: mongo.Connect (ReserveMongoAddress), client.Database(\"reservation-db\"), SeedOnce on reservation (hotelId+inDate+outDate) and number (hotelId) collections; note: Runs at startup; seeds one reservation doc + 80 hotel room-count docs only when empty.; source: cmd/reservation/db.go:26-85\n  - uses: reservation-db.number (write), reservation-db.reservation (write)\n\n### service_class\n- **Server** `hotel-reservation:comp:Server` [services/reservation/server.go:30]: gRPC server struct: consul registration, interceptor chain, optional TLS, graceful shutdown.\n  - class: reservation.Server; role: gRPC server; registers in Consul, builds interceptor chain (otgrpc then obs.ServerInterceptor), optional TLS, serves on :Port, graceful shutdown on SIGTERM (obs.ServeGRPC).; source: services/reservation/server.go:30-85\n\n## Resources\n### cache\n- **memcached reserve** `hotel-reservation:cache:reserve` [services/reservation/server.go:121]: Memcached (vps2:11213) cache for per-night booked counts and per-hotel capacity, cache-aside pattern.\n  - cache: memcached-reserve vps2:11213 (memcached@reserve, 128 MB); key_patterns: [\"<hotelId>_<inDate>_<outDate> = int booked-count for that night\", \"<hotelId>_cap = int hotel room capacity\"]; functions: read+write: MakeReservation Get/Set server.go:122,158,175,189; read+write: CheckAvailability GetMul\u2026\n\n### external_api\n- **Consul** `hotel-reservation:ext:consul` [cmd/reservation/main.go:61]: Consul agent for service registration/health (vps1:8500).\n  - env_var: consulAddress (/etc/hotel/config.json); host: vps1:8500; port: 8500; protocol: http; note: Register/Deregister service srv-reservation; drives Consul health checks against gRPC :8087.; retries: n/a\n- **Jaeger** `hotel-reservation:ext:jaeger` [cmd/reservation/main.go:54]: Jaeger agent (UDP 6831) for distributed tracing.\n  - env_var: jaegerAddress (/etc/hotel/config.json); host: mon:6831; port: 6831/udp; protocol: thrift-compact udp (jaeger reporter); note: Spans from otgrpc server interceptor + manual spans in CheckAvailability.; sample_ratio: JAEGER_SAMPLE_RATIO env (value unverified)\n- **Memcached reserve** `hotel-reservation:ext:memc` [cmd/reservation/main.go:41]: Memcached client to memcached-reserve (vps2:11213).\n  - env_var: ReserveMemcAddress (/etc/hotel/config.json); host: vps2:11213; port: 11213; protocol: memcached text; note: Cache-aside for per-night counts and capacity.; timeout: MEMC_TIMEOUT env (default 2s) + MaxIdleConns 512\n- **MongoDB reservation** `hotel-reservation:ext:mongo` [cmd/reservation/main.go:36]: MongoDB connection to mongod@reservation (vps3:27021) for reservation-db.\n  - env_var: ReserveMongoAddress (/etc/hotel/config.json); host: vps3:27021; port: 27021; protocol: mongo wire; note: Reads reservation + number collections, writes reservation. Auth via connection URI (password masked in config).; timeout: none set (driver default)\n\n### log_source\n- **journald (hotel@reservation)** `hotel-reservation:log:journal` [obs/metrics.go:88]: zerolog stdout captured by journald; read with journalctl -u hotel@reservation.\n  - format: zerolog console (RFC3339 timestamp, caller, svc=reservation), stdout -> journald; command: journalctl -u hotel@reservation; records: startup, config read, DB/memc init, consul register, per-request failures (code+method via interceptor), business panics, trace-level cache hit/miss lines (onl\u2026\n\n### setting\n- **/etc/hotel/config.json** `hotel-reservation:setting:config.json` [cmd/reservation/main.go:23]: Main config file (HOTEL_CONFIG) supplying Reserve* keys, consul and jaeger addresses.\n  - keys_used: [\"ReservePort (8087)\", \"ReserveIP (bind address, may be empty)\", \"ReserveMongoAddress (vps3:27021, auth URI)\", \"ReserveMemcAddress (vps2:11213)\", \"consulAddress (vps1:8500)\", \"jaegerAddress (mon:6831)\"]; note: Read by cmd/reservation/main.go as map[string]string. File is root-only (0640 r\u2026\n- **/etc/hotel/reservation.env** `hotel-reservation:setting:reservation.env` [tune/setting.go:1]: Per-service env file (LOG_LEVEL, GC, MEMC_TIMEOUT, METRICS_PORT, optional TLS/JAEGER_SAMPLE_RATIO).\n  - env_vars: [\"HOTEL_CONFIG=/etc/hotel/config.json\", \"LOG_LEVEL (default info)\", \"GC (default 100)\", \"MEMC_TIMEOUT (default 2s)\", \"METRICS_PORT (9087; no listener if unset)\", \"JAEGER_SAMPLE_RATIO (value unverified)\", \"TLS env (may enable TLS; unverified)\"]; note: EnvironmentFile /etc/hotel/reservation.\u2026\n\n### table\n- **reservation-db.number** `hotel-reservation:table:number` [services/reservation/server.go:425]: Collection with per-hotel room capacity (numberOfRoom); read to compare against booked counts.\n  - database: reservation-db; mongo_instance: mongod@reservation vps3:27021; columns: [\"hotelId\", \"numberOfRoom\"]; indexes: [\"{hotelId:1} (created by SeedOnce)\"]; functions: seed: cmd/reservation/db.go:74 (SeedOnce, 80 hotel room counts); read: MakeReservation numCollection.FindOne server.go:168, CheckA\u2026\n- **reservation-db.reservation** `hotel-reservation:table:reservation` [services/reservation/server.go:417]: Collection holding one reservation document per night; read on availability checks, written on booking.\n  - database: reservation-db; mongo_instance: mongod@reservation vps3:27021; columns: [\"hotelId\", \"customerName\", \"inDate\", \"outDate\", \"number\"]; indexes: [\"{hotelId:1,inDate:1,outDate:1} (created by SeedOnce)\"]; functions: seed: cmd/reservation/db.go:69 (SeedOnce); read: MakeReservation resCollection.F\u2026\n\n## Dependencies\n### library\n- **go.mongodb.org/mongo-driver** `hotel-reservation:dep:mongo-driver` [go.mod:17]: MongoDB driver.\n  - declared: v1.12.2 (go.mod); note: Connects to reservation-db on vps3:27021; event.CommandMonitor in obs adds mongo_op_duration_seconds metrics.\n- **gomemcache** `hotel-reservation:dep:gomemcache` [go.mod:6]: Memcached client (bradfitz/gomemcache).\n  - functions: NewMemCClient2 (client from ReserveMemcAddress, split on comma), GetMemCTimeout (MEMC_TIMEOUT env, default 2s), MaxIdleConns 512, panic early if servers list invalid\n- **google.golang.org/grpc** `hotel-reservation:dep:grpc` [go.mod:19]: gRPC framework for the server.\n  - declared: v1.56.3 (go.mod); note: Serves gRPC on :8087; keepalive server params 120s, PermitWithoutStream. No client conns in this service.\n- **google/uuid** `hotel-reservation:dep:uuid` [go.mod:7]: UUID for Consul registration id.\n  - declared: v1.4.0 (go.mod); note: uuid.New() in Server.Run for the Consul registration ID.\n- **grpc-ecosystem/grpc-opentracing** `hotel-reservation:dep:grpc-opentracing` [go.mod:8]: OpenTracing gRPC interceptor for tracing.\n  - declared: v0.0.0-20180507213350-8e809c8a8645 (go.mod); note: otgrpc.OpenTracingServerInterceptor wraps every gRPC method with an OpenTracing span (feeds Jaeger).\n- **hashicorp/consul/api** `hotel-reservation:dep:consul-api` [go.mod:10]: Consul API client.\n  - declared: v1.26.1 (go.mod; replace hashicorp/consul v1.15.7); note: registry.Client registers srv-reservation on vps1:8500 with TTL health check.\n- **opentracing/opentracing-go** `hotel-reservation:dep:opentracing` [go.mod:13]: OpenTracing API.\n  - declared: v1.2.0 (go.mod); note: opentracing-go global tracer set in Server.Run; manual spans in CheckAvailability.\n- **prometheus/client_golang** `hotel-reservation:dep:prometheus` [go.mod:14]: Prometheus client for the /metrics endpoint.\n  - declared: v1.17.0 (go.mod); note: obs.Init serves /metrics on METRICS_PORT (9087); promauto registers grpc/http/cache/mongo/business metrics. Business counter: hotel_business_events_total{service=reservation, event=make_reservation, result=booked|no_rooms}.\n- **rs/zerolog** `hotel-reservation:dep:zerolog` [go.mod:15]: Structured logging to stdout (journald).\n  - declared: v1.31.0 (go.mod); note: zerolog ConsoleWriter to stdout (RFC3339, NoColor), with svc tag and level hook counting app_log_messages_total. LOG_LEVEL controls global level.\n- **uber/jaeger-client-go** `hotel-reservation:dep:jaeger-client` [go.mod:16]: Jaeger client (OpenTracing implementation).\n  - declared: v2.30.0+incompatible (go.mod); note: tracing.Init (tracing/tracer.go) builds a jaeger reporter to jaegerAddress (6831/udp).\n\n[ref E17]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1039,
+   "ts": "2026-12-05T08:05:05+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe reservation service map confirms the suspect: `MakeReservation` (services/reservation/server.go:101) has a new stay-length gate at lines 112-117. Let me read the actual code and verify the deploy timing in parallel.\n\n\n"
+   }
+  },
+  {
+   "id": 1040,
+   "ts": "2026-12-05T08:05:05+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_file",
+    "args": {
+     "limit": 110,
+     "offset": 90,
+     "path": "services/reservation/server.go"
+    }
+   }
+  },
+  {
+   "id": 1041,
+   "ts": "2026-12-05T08:05:05+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "stat -c '%y %n' /opt/hotel/current/bin/reservation /opt/hotel/current/bin/frontend; systemctl show -p ActiveEnterTimestamp hotel@reservation hotel@frontend; grep -m1 -E 'LOG_LEVEL' /etc/hotel/reservation.env",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1042,
+   "ts": "2026-12-05T08:05:05+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_file",
+    "result": "    90\tfunc (s *Server) Shutdown() {\n    91\t\ts.Registry.Deregister(s.uuid)\n    92\t}\n    93\t\n    94\t// MakeReservation makes a reservation based on given information\n    95\tfunc (s *Server) MakeReservation(ctx context.Context, req *pb.Request) (*pb.Result, error) {\n    96\t\tres := new(pb.Result)\n    97\t\tres.HotelId = make([]string, 0)\n    98\t\n    99\t\tdatabase := s.MongoClient.Database(\"reservation-db\")\n   100\t\tresCollection := database.Collection(\"reservation\")\n   101\t\tnumCollection := database.Collection(\"number\")\n   102\t\n   103\t\tinDate, _ := time.Parse(\n   104\t\t\ttime.RFC3339,\n   105\t\t\treq.InDate+\"T12:00:00+00:00\")\n   106\t\n   107\t\toutDate, _ := time.Parse(\n   108\t\t\ttime.RFC3339,\n   109\t\t\treq.OutDate+\"T12:00:00+00:00\")\n   110\t\thotelId := req.HotelId[0]\n   111\t\n   112\t\t// Stays are 1 to 30 nights.\n   113\t\tif nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights {\n   114\t\t\tlog.Debug().Msgf(\"reservation for hotel %s rejected: %d nights\", hotelId, nights)\n   115\t\t\treturn res, nil\n   116\t\t}\n   117\t\n   118\t\tindate := inDate.String()[0:10]\n   119\t\n   120\t\tmemc_date_num_map := make(map[string]int)\n   121\t\n   122\t\tfor inDate.Before(outDate) {\n   123\t\t\t// check reservations\n   124\t\t\tcount := 0\n   125\t\t\tinDate = inDate.AddDate(0, 0, 1)\n   126\t\t\toutdate := inDate.String()[0:10]\n   127\t\n   128\t\t\t// first check memc\n   129\t\t\tmemc_key := hotelId + \"_\" + inDate.String()[0:10] + \"_\" + outdate\n   130\t\t\titem, err := s.MemcClient.Get(memc_key)\n   131\t\t\tobs.CacheResult(err, memcache.ErrCacheMiss)\n   132\t\t\tif err == nil {\n   133\t\t\t\t// memcached hit\n   134\t\t\t\tcount, _ = strconv.Atoi(string(item.Value))\n   135\t\t\t\tlog.Trace().Msgf(\"memcached hit %s = %d\", memc_key, count)\n   136\t\t\t\tmemc_date_num_map[memc_key] = count + int(req.RoomNumber)\n   137\t\n   138\t\t\t} else if err == memcache.ErrCacheMiss {\n   139\t\t\t\t// memcached miss\n   140\t\t\t\tlog.Trace().Msgf(\"memcached miss\")\n   141\t\t\t\tvar reserve []reservation\n   142\t\n   143\t\t\t\tfilter := bson.D{{\"hotelId\", hotelId}, {\"inDate\", indate}, {\"outDate\", outdate}}\n   144\t\t\t\tcurr, err := resCollection.Find(context.TODO(), filter)\n   145\t\t\t\tif err != nil {\n   146\t\t\t\t\tlog.Error().Msgf(\"Failed get reservation data: \", err)\n   147\t\t\t\t}\n   148\t\t\t\tcurr.All(context.TODO(), &reserve)\n   149\t\t\t\tif err != nil {\n   150\t\t\t\t\tlog.Panic().Msgf(\"Tried to find hotelId [%v] from date [%v] to date [%v], but got error\", hotelId, indate, outdate, err.Error())\n   151\t\t\t\t}\n   152\t\n   153\t\t\t\tfor _, r := range reserve {\n   154\t\t\t\t\tcount += r.Number\n   155\t\t\t\t}\n   156\t\n   157\t\t\t\tmemc_date_num_map[memc_key] = count + int(req.RoomNumber)\n   158\t\n   159\t\t\t} else {\n   160\t\t\t\tlog.Panic().Msgf(\"Tried to get memc_key [%v], but got memmcached error = %s\", memc_key, err)\n   161\t\t\t}\n   162\t\n   163\t\t\t// check capacity\n   164\t\t\t// check memc capacity\n   165\t\t\tmemc_cap_key := hotelId + \"_cap\"\n   166\t\t\titem, err = s.MemcClient.Get(memc_cap_key)\n   167\t\t\tobs.CacheResult(err, memcache.ErrCacheMiss)\n   168\t\t\thotel_cap := 0\n   169\t\t\tif err == nil {\n   170\t\t\t\t// memcached hit\n   171\t\t\t\thotel_cap, _ = strconv.Atoi(string(item.Value))\n   172\t\t\t\tlog.Trace().Msgf(\"memcached hit %s = %d\", memc_cap_key, hotel_cap)\n   173\t\t\t} else if err == memcache.ErrCacheMiss {\n   174\t\t\t\t// memcached miss\n   175\t\t\t\tvar num number\n   176\t\t\t\terr = numCollection.FindOne(context.TODO(), &bson.D{{\"hotelId\", hotelId}}).Decode(&num)\n   177\t\t\t\tif err != nil {\n   178\t\t\t\t\tlog.Panic().Msgf(\"Tried to find hotelId [%v], but got error\", hotelId, err.Error())\n   179\t\t\t\t}\n   180\t\t\t\thotel_cap = int(num.Number)\n   181\t\n   182\t\t\t\t// write to memcache\n   183\t\t\t\ts.MemcClient.Set(&memcache.Item{Key: memc_cap_key, Value: []byte(strconv.Itoa(hotel_cap))})\n   184\t\t\t} else {\n   185\t\t\t\tlog.Panic().Msgf(\"Tried to get memc_cap_key [%v], but got memmcached error = %s\", memc_cap_key, err)\n   186\t\t\t}\n   187\t\n   188\t\t\tif count+int(req.RoomNumber) > hotel_cap {\n   189\t\t\t\tobs.Business.WithLabelValues(\"reservation\", \"make_reservation\", \"no_rooms\").Inc()\n   190\t\t\t\treturn res, nil\n   191\t\t\t}\n   192\t\t\tindate = outdate\n   193\t\t}\n   194\t\n   195\t\t// only update reservation number cache after check succeeds\n   196\t\tfor key, val := range memc_date_num_map {\n   197\t\t\ts.MemcClient.Set(&memcache.Item{Key: key, Value: []byte(strconv.Itoa(val))})\n   198\t\t}\n   199\t\n[lines 90-199 of 436]\n[ref E18]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1043,
+   "ts": "2026-12-05T08:05:05+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "REFUSED: reservation.env looks like a secret file",
+    "is_error": true
+   }
+  },
+  {
+   "id": 1044,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nI've confirmed the code at `services/reservation/server.go:113` \u2014 the nights gate uses `outDate.Day() - inDate.Day()` (day-of-month numbers, 1\u201331), not the actual date difference. The ssh command was rejected because it touched a secrets file. I'll re-run it without that and collect further evidence in parallel.\n\n\n\n"
+   }
+  },
+  {
+   "id": 1045,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "context": 2,
+     "path": "services/reservation",
+     "pattern": "maxNights"
+    }
+   }
+  },
+  {
+   "id": 1046,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "stat -c '%y %n' /opt/hotel/current/bin/reservation /opt/hotel/current/bin/frontend; systemctl show -p ActiveEnterTimestamp -p NRestarts hotel@reservation hotel@frontend; journalctl -u hotel@reservation --since '2026-12-05 01:40' --until '2026-12-05 01:50' -n 12 | tail -n 12",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1047,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "prometheus_query",
+    "args": {
+     "kind": "metric_names",
+     "match": "{__name__=~\"traffic.*\"}"
+    }
+   }
+  },
+  {
+   "id": 1048,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/reservation/server.go-27-const name = \"srv-reservation\"\nservices/reservation/server.go-28-\nservices/reservation/server.go:29:const maxNights = 30\nservices/reservation/server.go-30-\nservices/reservation/server.go-31-// Server implements the user service\n--\nservices/reservation/server.go-111-\nservices/reservation/server.go-112-\t// Stays are 1 to 30 nights.\nservices/reservation/server.go:113:\tif nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights {\nservices/reservation/server.go-114-\t\tlog.Debug().Msgf(\"reservation for hotel %s rejected: %d nights\", hotelId, nights)\nservices/reservation/server.go-115-\t\treturn res, nil\n\n[ref E19]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1049,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n2026-12-05 01:10:13.573707062 +0000 /opt/hotel/current/bin/reservation\n2026-12-05 01:10:13.456709890 +0000 /opt/hotel/current/bin/frontend\nNRestarts=0\nActiveEnterTimestamp=Sat 2026-12-05 01:10:24 UTC\n\nNRestarts=0\nActiveEnterTimestamp=\n-- No entries --\n\n[ref E21]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1050,
+   "ts": "2026-12-05T08:05:14+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "prometheus_query",
+    "result": "0 metric names\n\n[ref E20]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1056,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nCode and deploy timing both confirmed: the buggy gate is live at `server.go:113` (`maxNights = 30` at line 29), and the reservation binary was deployed at 2026-12-05 01:10 UTC today with the service running since 01:10:24. Now let me check the frontend's user-facing message, whether bookings generally succeed (ruling out systemic failure), and recent errors.\n\n\n\n"
+   }
+  },
+  {
+   "id": 1057,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "context": 6,
+     "path": "services/frontend",
+     "pattern": "MakeReservation|Already reserved|res.HotelId"
+    }
+   }
+  },
+  {
+   "id": 1058,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "hotel_business_events_total{service=\"reservation\"}"
+    }
+   }
+  },
+  {
+   "id": 1059,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "level": "error",
+     "minutes": 10,
+     "pattern": "MakeReservation|reservation",
+     "since": "-30m",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1060,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/server.go-628-\tif recResp.Correct == false {\nservices/frontend/server.go-629-\t\tstr = \"Failed. Please check your username and password. \"\nservices/frontend/server.go-630-\t}\nservices/frontend/server.go-631-\nservices/frontend/server.go-632-\t// Make reservation\nservices/frontend/server.go:633:\tresResp, err := s.reservationClient.MakeReservation(ctx, &reservation.Request{\nservices/frontend/server.go-634-\t\tCustomerName: customerName,\nservices/frontend/server.go-635-\t\tHotelId:      []string{hotelId},\nservices/frontend/server.go-636-\t\tInDate:       inDate,\nservices/frontend/server.go-637-\t\tOutDate:      outDate,\nservices/frontend/server.go-638-\t\tRoomNumber:   int32(numberOfRoom),\n--\nservices/frontend/server.go-640-\tif err != nil {\nservices/frontend/server.go-641-\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\nservices/frontend/server.go-642-\t\treturn\nservices/frontend/server.go-643-\t}\nservices/frontend/server.go-644-\tif len(resResp.HotelId) == 0 {\nservices/frontend/server.go:645:\t\tstr = \"Failed. Already reserved. \"\nservices/frontend/server.go-646-\t}\nservices/frontend/server.go-647-\nservices/frontend/server.go-648-\tres := map[string]interface{}{\nservices/frontend/server.go-649-\t\t\"message\": str,\nservices/frontend/server.go-650-\t}\n\n[ref E22]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1061,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "1 series\n{__name__=hotel_business_events_total,event=make_reservation,exported_service=reservation,host=vps2,instance=vps2:9087,job=hotel,result=booked,role=services,service=reservation} = 4095 (at 08:05:23)\n[ref E23]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1062,
+   "ts": "2026-12-05T08:05:23+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "Known log sources (from the memory; sizes checked now):\n- File log (dormant) (alertmanager): /var/log/prometheus/prometheus-alertmanager.log (absent; /var/log/prometheus/ empty) (not found on vps2)\n- Journal log (alertmanager): journalctl -u prometheus-alertmanager\n- consul agent log (journald) (consul): journalctl -u consul (on vps1)\n- hotel access log (/var/log/nginx/hotel_access.log) (nginx)\n- hotel error log (/var/log/nginx/hotel_error.log, warn) (nginx)\n- journal (hotel search): journalctl -u hotel@search\n- journal (hotel-report) (hotel report)\n- journal (hotel@profile) (hotel profile)\n- journal (hotel@rate) (hotel rate)\n- journal (hotel@review) (hotel review)\n- journal (journalctl -u hotel@recommendation) (hotel recommendation)\n- journalctl -u hotel@attractions (hotel attractions): journalctl -u hotel@attractions\n- journald (hotel-traffic) (hotel traffic generator)\n- journald (hotel@reservation) (hotel reservation)\n- journald (memcached@*.service) (memcached (x4))\n- journald (stdout/stderr) (vpsmon): journalctl -u vpsmon\n- journald (zerolog) (hotel frontend): journalctl -u hotel@frontend\n- journald hotel@user (hotel user)\n- journald log (blackbox exporter)\n- journald stdout (prometheus)\n- journald unit log (nginx exporter)\n- journald unit log (node exporter)\n- stdout \u2192 journald (zerolog) (hotel geo)\n[ref E24]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1066,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n\n\n"
+   }
+  },
+  {
+   "id": 1067,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "count by (__name__) ({job=\"traffic\"})"
+    }
+   }
+  },
+  {
+   "id": 1068,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "minutes": 8,
+     "pattern": "reject|panic|error",
+     "since": "-15m",
+     "source": "journalctl -u hotel@reservation",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1069,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "level": "error",
+     "since": "-15m",
+     "vps": "vps1"
+    }
+   }
+  },
+  {
+   "id": 1070,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "8 series\n{__name__=scrape_duration_seconds} = 1 (at 08:05:30)\n{__name__=scrape_samples_post_metric_relabeling} = 1 (at 08:05:30)\n{__name__=scrape_samples_scraped} = 1 (at 08:05:30)\n{__name__=scrape_series_added} = 1 (at 08:05:30)\n{__name__=sim_action_failures_total} = 23 (at 08:05:30)\n{__name__=sim_action_latency_seconds_sum} = 6 (at 08:05:30)\n{__name__=sim_actions_total} = 6 (at 08:05:30)\n{__name__=up} = 1 (at 08:05:30)\n[ref E25]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1071,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "ERROR: source is a file path (/var/log/...), journal:<systemd unit> or docker:<container>",
+    "is_error": true
+   }
+  },
+  {
+   "id": 1072,
+   "ts": "2026-12-05T08:05:30+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "Known log sources (from the memory; sizes checked now):\n- File log (dormant) (alertmanager): /var/log/prometheus/prometheus-alertmanager.log (absent; /var/log/prometheus/ empty) (not found on vps1)\n- Journal log (alertmanager): journalctl -u prometheus-alertmanager\n- consul agent log (journald) (consul): journalctl -u consul (on vps1)\n- hotel access log (/var/log/nginx/hotel_access.log) (nginx)\n- hotel error log (/var/log/nginx/hotel_error.log, warn) (nginx)\n- journal (hotel search): journalctl -u hotel@search\n- journal (hotel-report) (hotel report)\n- journal (hotel@profile) (hotel profile)\n- journal (hotel@rate) (hotel rate)\n- journal (hotel@review) (hotel review)\n- journal (journalctl -u hotel@recommendation) (hotel recommendation)\n- journalctl -u hotel@attractions (hotel attractions): journalctl -u hotel@attractions\n- journald (hotel-traffic) (hotel traffic generator)\n- journald (hotel@reservation) (hotel reservation)\n- journald (memcached@*.service) (memcached (x4))\n- journald (stdout/stderr) (vpsmon): journalctl -u vpsmon\n- journald (zerolog) (hotel frontend): journalctl -u hotel@frontend\n- journald hotel@user (hotel user)\n- journald log (blackbox exporter)\n- journald stdout (prometheus)\n- journald unit log (nginx exporter)\n- journald unit log (node exporter)\n- stdout \u2192 journald (zerolog) (hotel geo)\n[ref E26]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1082,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe traffic generator exposes `sim_actions_total`/`sim_action_failures_total`. Let me break them down by action and read the reservation journal with the correct source syntax.\n\n\n\n"
+   }
+  },
+  {
+   "id": 1083,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sim_actions_total"
+    }
+   }
+  },
+  {
+   "id": 1084,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "promql",
+    "args": {
+     "query": "sim_action_failures_total"
+    }
+   }
+  },
+  {
+   "id": 1085,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "pattern": "rejected|reservation",
+     "since": "-20m",
+     "source": "journal:hotel@reservation",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1086,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "6 series\n{__name__=sim_actions_total,action=abandoned,host=mon,instance=localhost:9300,job=traffic,role=control,service=hotel-traffic} = 2.265e+04 (at 08:05:33)\n{__name__=sim_actions_total,action=bot,host=mon,instance=localhost:9300,job=traffic,role=control,service=hotel-traffic} = 1.492e+04 (at 08:05:33)\n{__name__=sim_actions_total,action=login,host=mon,instance=localhost:9300,job=traffic,role=control,service=hotel-traffic} = 6963 (at 08:05:33)\n{__name__=sim_actions_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,role=control,service=hotel-traffic} = 2.782e+05 (at 08:05:33)\n{__name__=sim_actions_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,role=control,service=hotel-traffic} = 5887 (at 08:05:33)\n{__name__=sim_actions_total,action=search,host=mon,instance=localhost:9300,job=traffic,role=control,service=hotel-traffic} = 4.295e+05 (at 08:05:33)\n[ref E28]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1087,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "promql",
+    "result": "23 series (showing 20)\n{__name__=sim_action_failures_total,action=abandoned,host=mon,instance=localhost:9300,job=traffic,reason=none,role=control,service=hotel-traffic} = 0 (at 08:05:33)\n{__name__=sim_action_failures_total,action=bot,host=mon,instance=localhost:9300,job=traffic,reason=none,role=control,service=hotel-traffic} = 0 (at 08:05:33)\n{__name__=sim_action_failures_total,action=login,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic} = 1469 (at 08:05:33)\n{__name__=sim_action_failures_total,action=login,host=mon,instance=localhost:9300,job=traffic,reason=none,role=control,service=hotel-traffic} = 0 (at 08:05:33)\n{__name__=sim_action_failures_total,action=login,host=mon,instance=localhost:9300,job=traffic,reason=timeouterror,role=control,service=hotel-traffic} = 401 (at 08:05:33)\n{__name__=sim_action_failures_total,action=login,host=mon,instance=localhost:9300,job=traffic,reason=urlerror,role=control,service=hotel-traffic} = 912 (at 08:05:33)\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic} = 1.105e+05 (at 08:05:33)\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=http_500,role=control,service=hotel-traffic} = 45 (at 08:05:33)\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=http_502,role=control,service=hotel-traffic} = 6 (at 08:05:33)\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=none,role=control,service=hotel-traffic} = 0 (at 08:05:33)\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=timeouterror,role=control,service=hotel-traffic} = 4 (at 08:05:33)\n{__name__=sim_action_failures_total,action=recommend,host=mon,instance=localhost:9300,job=traffic,reason=urlerror,role=control,service=hotel-traffic} = 5236 (at 08:05:33)\n{__name__=sim_action_failures_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic} = 1432 (at 08:05:33)\n{__name__=sim_action_failures_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,reason=http_502,role=control,service=hotel-traffic} = 1 (at 08:05:33)\n{__name__=sim_action_failures_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,reason=none,role=control,service=hotel-traffic} = 0 (at 08:05:33)\n{__name__=sim_action_failures_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,reason=timeouterror,role=control,service=hotel-traffic} = 211 (at 08:05:33)\n{__name__=sim_action_failures_total,action=reserve,host=mon,instance=localhost:9300,job=traffic,reason=urlerror,role=control,service=hotel-traffic} = 52 (at 08:05:33)\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_429,role=control,service=hotel-traffic} = 1.696e+05 (at 08:05:33)\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_500,role=control,service=hotel-traffic} = 1034 (at 08:05:33)\n{__name__=sim_action_failures_total,action=search,host=mon,instance=localhost:9300,job=traffic,reason=http_502,role=control,service=hotel-traffic} = 8 (at 08:05:33)\n[ref E27]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1088,
+   "ts": "2026-12-05T08:05:33+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@reservation on vps2\nERROR running `journalctl -u hotel@reservation --no-pager -q -o short-iso --since '2026-12-05 07:45:33 UTC' --until '2026-12-05 08:05:33 UTC' -g 'rejected|reservation' --case-sensitive=false -n 600`: exit 1: \n[ref E29]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1089,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe evidence is converging:\n- **E23**: 4,095 reservations succeeded (`result=booked`) \u2014 same-month stays work. The month-spanning rejection path at server.go:113-115 returns empty without incrementing any counter or error.\n- **E22**: The frontend maps an empty result to \"Failed. Already reserved.\" \u2014 the misleading message the customer is seeing.\n- **E29**: Zero \"rejected\" lines in the reservation journal \u2014 consistent with Debug-only logging at the default info level.\n\nLet's confirm the last two points: check whether the traffic generator even attempts month-spanning reservations in the first place, and whether any debug lines appear at all in the reservation journal (to verify the log level).\n\n\n\n"
+   }
+  },
+  {
+   "id": 1090,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "run_script",
+    "args": {
+     "code": "import re\nsrc = open('/repo/../../opt/hotel-traffic/hotel-traffic.py').read() if False else None\nprint(\"not in repo copy; will read on mon\")\n",
+     "language": "python"
+    }
+   }
+  },
+  {
+   "id": 1091,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "ssh_read",
+    "args": {
+     "command": "grep -n -A6 'def reserve' /opt/hotel-traffic/hotel-traffic.py | head -40; grep -n 'days\\|randint' /opt/hotel-traffic/hotel-traffic.py | head -20",
+     "vps": "mon"
+    }
+   }
+  },
+  {
+   "id": 1092,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "read_log",
+    "args": {
+     "last": 15,
+     "source": "journal:hotel@reservation",
+     "vps": "vps2"
+    }
+   }
+  },
+  {
+   "id": 1093,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "run_script",
+    "result": "[exit 0]\nnot in repo copy; will read on mon\n\n[ref E32]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1094,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "ssh_read",
+    "result": "[exit 0]\n113:def reserve():\n114-    d_in, d_out = dates(5)\n115-    u, p = user()\n116-    return call(\"reserve\", \"POST\", \"/reservation\", {\n117-        \"inDate\": d_in, \"outDate\": d_out, \"hotelId\": random.randint(1, 80),\n118-        \"customerName\": u, \"username\": u, \"password\": p, \"number\": 1})\n119-\n81:    i = random.randint(0, 500)\n86:    d_in = random.randint(9, 23)\n87:    d_out = random.randint(d_in + 1, min(24, d_in + max_len))\n92:    return (round(38.0235 + (random.randint(0, 481) - 240.5) / 1000.0, 4),\n93:            round(-122.095 + (random.randint(0, 325) - 157.0) / 1000.0, 4))\n117:        \"inDate\": d_in, \"outDate\": d_out, \"hotelId\": random.randint(1, 80),\n\n[ref E30]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1095,
+   "ts": "2026-12-05T08:05:43+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "read_log",
+    "result": "journal of hotel@reservation on vps2 (journald: every line has its time)\nnote: only the newest 15 lines were read\n15 entries:\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/db.go:78 > Successfully inserted test data into reservation DB svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:39 > Read profile memcashed address: vps2:11213 svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:40 > Initializing Memcashed client... svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/tune/setting.go:60 > Tune: GetMemCTimeout 10 svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:42 > Success svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:53 > Initializing jaeger agent [service name: reservation | host: mon:6831]... svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/tracing/tracer.go:27 > Jaeger client: adjusted sample ratio 0.100000 svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/tracing/tracer.go:41 > Overriding Jaeger config with env variables svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:58 > Jaeger agent initialized svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:60 > Initializing consul agent [host: vps1:8500]... svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:65 > Consul agent initialized svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/cmd/reservation/main.go:76 > Starting server... svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z ERR hotel/registry/registry.go:58 > An invalid network CIDR is set in environment DSB_HOTELRESERV_GRPC_NETWORK:  svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/registry/registry.go:97 > Trying to register service [ name: srv-reservation, id: a95304a4-182e-494a-b9ac-f4b7fb4501c5, address: 10.97.0.232:8087 ] svc=reservation\n2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/services/reservation/server.go:84 > Successfully registered in consul svc=reservation\n[ref E31]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1099,
+   "ts": "2026-12-05T08:05:56+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nThe full picture is coming together. The last verification items are as follows: confirm that the nights (number of nights) gate is the **only** date check in the reservation flow, and that the frontend is not doing its own date verification.\n\n\n"
+   }
+  },
+  {
+   "id": 1100,
+   "ts": "2026-12-05T08:05:56+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "context": 1,
+     "path": "services/reservation",
+     "pattern": "\\.Day\\(\\)|Sub\\(|nights"
+    }
+   }
+  },
+  {
+   "id": 1101,
+   "ts": "2026-12-05T08:05:56+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "grep",
+    "args": {
+     "context": 3,
+     "path": "services/frontend",
+     "pattern": "time.Parse|Date\\(\\)|inDate, outDate|outDate, inDate"
+    }
+   }
+  },
+  {
+   "id": 1102,
+   "ts": "2026-12-05T08:05:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/reservation/server.go-111-\nservices/reservation/server.go:112:\t// Stays are 1 to 30 nights.\nservices/reservation/server.go:113:\tif nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights {\nservices/reservation/server.go:114:\t\tlog.Debug().Msgf(\"reservation for hotel %s rejected: %d nights\", hotelId, nights)\nservices/reservation/server.go-115-\t\treturn res, nil\n\n[ref E33]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1103,
+   "ts": "2026-12-05T08:05:56+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "grep",
+    "result": "services/frontend/server.go-209-\tlog.Trace().Msg(\"starts searchHandler\")\nservices/frontend/server.go-210-\nservices/frontend/server.go-211-\t// in/out dates from query params\nservices/frontend/server.go:212:\tinDate, outDate := r.URL.Query().Get(\"inDate\"), r.URL.Query().Get(\"outDate\")\nservices/frontend/server.go-213-\tif inDate == \"\" || outDate == \"\" {\nservices/frontend/server.go-214-\t\thttp.Error(w, \"Please specify inDate/outDate params\", http.StatusBadRequest)\nservices/frontend/server.go-215-\t\treturn\n--\nservices/frontend/server.go-229-\nservices/frontend/server.go-230-\tlog.Trace().Msg(\"starts searchHandler querying downstream\")\nservices/frontend/server.go-231-\nservices/frontend/server.go:232:\tlog.Trace().Msgf(\"SEARCH [lat: %v, lon: %v, inDate: %v, outDate: %v\", lat, lon, inDate, outDate)\nservices/frontend/server.go-233-\t// search for best hotels\nservices/frontend/server.go-234-\tsearchResp, err := s.searchClient.Nearby(ctx, &search.NearbyRequest{\nservices/frontend/server.go-235-\t\tLat:     lat,\n--\nservices/frontend/server.go-579-\tw.Header().Set(\"Access-Control-Allow-Origin\", \"*\")\nservices/frontend/server.go-580-\tctx := r.Context()\nservices/frontend/server.go-581-\nservices/frontend/server.go:582:\tinDate, outDate := r.URL.Query().Get(\"inDate\"), r.URL.Query().Get(\"outDate\")\nservices/frontend/server.go-583-\tif inDate == \"\" || outDate == \"\" {\nservices/frontend/server.go-584-\t\thttp.Error(w, \"Please specify inDate/outDate params\", http.StatusBadRequest)\nservices/frontend/server.go-585-\t\treturn\n\n[ref E34]",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1110,
+   "ts": "2026-12-05T08:06:03+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\nAll hypotheses are resolved. Let me finalize the plan and submit the report.\n\n"
+   }
+  },
+  {
+   "id": 1111,
+   "ts": "2026-12-05T08:06:03+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "update_plan",
+    "args": {
+     "items": [
+      {
+       "note": "server.go:113 uses outDate.Day()-inDate.Day() (day-of-month), so any month-spanning stay yields nights<=0 and is silently rejected; maxNights=30 at :29",
+       "ref": "E18",
+       "status": "done",
+       "step": "Read reservation service map + locate night-count check in code (hypothesis: day-of-month subtraction breaks month-spanning stays)"
+      },
+      {
+       "note": "binary mtime 2026-12-05 01:10:13, unit active since 01:10:24, NRestarts=0 \u2014 d73b08f deploy is live",
+       "ref": "E21",
+       "status": "done",
+       "step": "Confirm deploy timing: reservation binary restarted with d73b08f on 2026-12-05"
+      },
+      {
+       "note": "4095 booked (same-month works); zero 'rejected' journal lines (Debug-only, invisible at info); frontend maps empty result to 'Already reserved'; traffic generator only books in-month dates",
+       "ref": "E23",
+       "status": "done",
+       "step": "Find runtime evidence: frontend/reservation logs around rejections, traffic metrics for reserve failures"
+      },
+      {
+       "note": "no no_rooms series (DB/capacity fine), no panics/errors in journal, frontend does no date validation (only non-empty check), no restarts",
+       "ref": "E33",
+       "status": "done",
+       "step": "Rule out alternatives (DB connection limits, availability check, frontend auth)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": 1112,
+   "ts": "2026-12-05T08:06:03+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "update_plan",
+    "result": "plan saved:\n[x] Read reservation service map + locate night-count check in code (hypothesis: day-of-month subtraction breaks month-spanning stays) (E18) - server.go:113 uses outDate.Day()-inDate.Day() (day-of-month), so any month-spanning stay yields nights<=0 and is silently rejected; maxNights=30 at :29\n[x] Confirm deploy timing: reservation binary restarted with d73b08f on 2026-12-05 (E21) - binary mtime 2026-12-05 01:10:13, unit active since 01:10:24, NRestarts=0 \u2014 d73b08f deploy is live\n[x] Find runtime evidence: frontend/reservation logs around rejections, traffic metrics for reserve failures (E23) - 4095 booked (same-month works); zero 'rejected' journal lines (Debug-only, invisible at info); frontend maps empty result to 'Already reserved'; traffic generator only books in-month dates\n[x] Rule out alternatives (DB connection limits, availability check, frontend auth) (E33) - no no_rooms series (DB/capacity fine), no panics/errors in journal, frontend does no date validation (only non-empty check), no restarts",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1113,
+   "ts": "2026-12-05T08:06:06+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n"
+   }
+  },
+  {
+   "id": 1114,
+   "ts": "2026-12-05T08:06:06+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "cheatsheet_write",
+    "args": {
+     "body": "MakeReservation (services/reservation/server.go:113) computes nights as outDate.Day() - inDate.Day() (day-of-month numbers). Any stay crossing a month boundary yields nights<=0 -> silently rejected (returns empty pb.Result, no error, no counter). Frontend maps empty result to \"Failed. Already reserved.\" (server.go:645). Rejection is log.Debug only - invisible at LOG_LEVEL=info and no metric (hotel_business_events_total{event=make_reservation} has no rejection result), so the bug is only visible from the code. Deployed live 2026-12-05 01:10 UTC (d73b08f). Fix: compare dates (outDate.Sub(inDate)/24h) not .Day() values.",
+     "services": [
+      "hotel reservation",
+      "hotel frontend"
+     ],
+     "title": "Reservation month-spanning stays silently rejected (nights by .Day() subtraction, Debug log only)"
+    }
+   }
+  },
+  {
+   "id": 1115,
+   "ts": "2026-12-05T08:06:06+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "cheatsheet_write",
+    "result": "saved note #4",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1126,
+   "ts": "2026-12-05T08:06:16+00:00",
+   "type": "assistant",
+   "content": {
+    "text": "\n\n"
+   }
+  },
+  {
+   "id": 1127,
+   "ts": "2026-12-05T08:06:16+00:00",
+   "type": "tool_call",
+   "content": {
+    "name": "submit_report",
+    "args": {
+     "confidence": 0.95,
+     "evidence": [
+      {
+       "detail": "MakeReservation: inDate/outDate parsed from request, then 'if nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights' (maxNights=30) -> log.Debug('reservation for hotel %s rejected: %d nights') and 'return res, nil' (empty HotelId, no error, no metric). .Day() is the day-of-month (1-31), so a stay ending in the next month computes a negative or zero number of 'nights' and is rejected; e.g. 2026-12-28 -> 2026-01-04 gives 4-28 = -24.",
+       "kind": "code",
+       "quote": "if nights := outDate.Day() - inDate.Day(); nights < 1 || nights > maxNights {",
+       "ref": "E18"
+      },
+      {
+       "detail": "const maxNights = 30 at server.go:29; grep over services/reservation shows this is the only nights/date-arithmetic check in the whole service.",
+       "kind": "code",
+       "quote": "const maxNights = 30",
+       "ref": "E19"
+      },
+      {
+       "detail": "reservation and frontend binaries both rebuilt 2026-12-05 01:10:13 (d73b08f); hotel@reservation ActiveEnterTimestamp Sat 2026-12-05 01:10:24 UTC, NRestarts=0 -> the buggy code is live since 01:10 today and the service is otherwise healthy.",
+       "kind": "command",
+       "quote": "ActiveEnterTimestamp=Sat 2026-12-05 01:10:24 UTC",
+       "ref": "E21"
+      },
+      {
+       "detail": "Frontend /reservation handler: on gRPC error it returns 500, but when resResp.HotelId is empty it replies 200 with 'Failed. Already reserved.' - so customers booking across a month boundary see a wrong 'already reserved' message, not an error.",
+       "kind": "code",
+       "quote": "str = \"Failed. Already reserved. \"",
+       "ref": "E22"
+      },
+      {
+       "detail": "Only one business-event series exists: make_reservation result=booked = 4095 (since 01:10 deploy). The rejection path increments no counter, so rejections are invisible in metrics; no_rooms has never fired (capacity/DB path healthy).",
+       "kind": "metric",
+       "quote": "hotel_business_events_total,event=make_reservation,exported_service=reservation,host=vps2,instance=vps2:9087,job=hotel,role=services,service=reservation,result=booked = 4095",
+       "ref": "E23"
+      },
+      {
+       "detail": "hotel@reservation journal since deploy: startup lines only; zero entries matching 'rejected|reservation' in the last 20 minutes - consistent with the rejection being logged only at Debug while the unit runs at info level.",
+       "kind": "log",
+       "quote": "ERROR running `journalctl -u hotel@reservation ... -g 'rejected|reservation'`: exit 1:",
+       "ref": "E29"
+      },
+      {
+       "detail": "Full journal (last 15 lines): clean startup at 01:10:24 (DB seeded, memcached init, jaeger, consul register), no panics or errors afterwards - rules out DB connection issues (mongod maxIncomingConnections=5) and crashes as the cause of this specific symptom.",
+       "kind": "log",
+       "quote": "2026-12-05T01:10:24+00:00 vps2 reservation[50207]: 2026-12-05T01:10:24Z INF hotel/services/reservation/server.go:84 > Successfully registered in consul svc=reservation",
+       "ref": "E31"
+      },
+      {
+       "detail": "Frontend only checks that inDate/outDate are non-empty (server.go:582-585) and forwards them verbatim - no other date validation in the flow; load generator only books in-month stays (hotel-traffic.py:86-87: d_in 9-23, d_out up to 24) so it never exercises the cross-month case.",
+       "kind": "code",
+       "quote": "d_in = random.randint(9, 23)",
+       "ref": "E30"
+      }
+     ],
+     "recommendation": "Fix the stay-length gate in services/reservation/server.go:113 (deployed at /opt/hotel/current/bin/reservation, unit hotel@reservation on vps2): compute nights as the real date difference, e.g. int(outDate.Sub(inDate).Hours() / 24), and keep the 1..maxNights (30) bounds check. Secondary hardening: (1) change the rejection log at server.go:114 from log.Debug to log.Warn (or Info) so silent rejections are visible at the default LOG_LEVEL=info; (2) emit a distinct business metric result (e.g. hotel_business_events_total{result=rejected_nights}) so the failure mode is observable in Prometheus; (3) in the frontend /reservation handler (services/frontend/server.go:644-645), stop mapping an empty MakeReservation result to the generic 'Failed. Already reserved.' message - have MakeReservation return a typed reason (nights out of range vs no rooms) and surface an accurate message to the customer.",
+     "services": [
+      "hotel reservation",
+      "hotel frontend"
+     ],
+     "summary": "Since the d73b08f deploy at 2026-12-05 01:10 UTC, the reservation service's new stay-length gate computes the number of nights as the difference of the two dates' day-of-month values (outDate.Day() - inDate.Day()) instead of the actual date difference (services/reservation/server.go:113). For any stay that ends in the next calendar month this yields a non-positive number of \"nights\", so every month-spanning booking is silently rejected: MakeReservation returns an empty result with no error and no metric, and the frontend maps the empty result to the misleading message \"Failed. Already reserved.\" (services/frontend/server.go:645). Same-month stays work normally (4,095 bookings succeeded since deploy), and the rejection is logged only at Debug level, so it is invisible at the default info log level and produced no errors, restarts or resource issues.",
+     "title": "Month-spanning hotel stays silently rejected by reservation service",
+     "verdict": "root_cause"
+    }
+   }
+  },
+  {
+   "id": 1128,
+   "ts": "2026-12-05T08:06:16+00:00",
+   "type": "tool_result",
+   "content": {
+    "name": "submit_report",
+    "result": "report saved; the investigation is finished.",
+    "is_error": false
+   }
+  },
+  {
+   "id": 1129,
+   "ts": "2026-12-05T08:06:16+00:00",
+   "type": "info",
+   "content": {
+    "message": "report submitted: root_cause"
+   }
+  }
+ ]
+}
