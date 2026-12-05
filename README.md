@@ -63,8 +63,22 @@ access mode you pick in the wizard (one mode for all servers, changeable in Sett
 is equal to root), allow only these commands in sudoers (`visudo -f /etc/sudoers.d/vpsmon`):
 
 ```
-vpsmon-ro ALL=(root) NOPASSWD: /usr/bin/docker ps, /usr/bin/docker ps *, /usr/bin/docker inspect *, /usr/bin/docker images *, /usr/bin/docker compose ls *, /usr/bin/docker compose ps *
+vpsmon-ro ALL=(root) NOPASSWD: /usr/bin/docker ps, /usr/bin/docker ps *, /usr/bin/docker inspect *, /usr/bin/docker images, /usr/bin/docker images *, /usr/bin/docker image ls *, /usr/bin/docker image inspect *, /usr/bin/docker image history *, /usr/bin/docker history *, /usr/bin/docker container ls *, /usr/bin/docker container inspect *, /usr/bin/docker top *, /usr/bin/docker port *, /usr/bin/docker diff *, /usr/bin/docker stats *, /usr/bin/docker events *, /usr/bin/docker system df, /usr/bin/docker system df *, /usr/bin/docker network ls, /usr/bin/docker network ls *, /usr/bin/docker network inspect *, /usr/bin/docker volume ls, /usr/bin/docker volume ls *, /usr/bin/docker volume inspect *, /usr/bin/docker info, /usr/bin/docker version, /usr/bin/docker compose ls, /usr/bin/docker compose ls *, /usr/bin/docker logs *
 ```
+
+- `docker logs *` is for investigations: `read_log source=docker:<container>` reads a container's own log. The
+  memory agent never reads log contents (vpsmon refuses `docker logs` for it). Leave it out if investigations
+  should not read container logs.
+- vpsmon's own rules decide what runs (no `exec`, `-f` follow, `stats` without `--no-stream`, `events` without
+  `--until`, `rm`, `restart`...). The sudoers line is the second lock.
+- No `docker compose -p NAME ...` forms: sudo's `*` also matches spaces, so a rule like `docker compose -p * ps`
+  would match other compose commands too. The agent uses `docker ps --filter label=com.docker.compose.project=NAME`
+  instead.
+- Check the docker path with `command -v docker` (for example `/usr/bin/docker`, `/usr/local/bin/docker` or
+  `/snap/bin/docker`) and use it in the line.
+- If the user is already in the `docker` group, no sudoers line is needed.
+- Rootless Docker or Podman: each user sees only their own containers, so the SSH user must be the one that runs
+  them.
 
 To read root-owned config files (e.g. `/etc/postgresql/*/main/postgresql.conf`), add read access for that user
 with `setfacl`, or the agent records them as unreadable.

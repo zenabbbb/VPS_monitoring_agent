@@ -48,19 +48,30 @@ _DENIED = re.compile(r"permission denied|insufficient permissions|not seeing mes
                      r"no journal files were (found|opened)", re.I)
 
 
+def _sudo_group(cmd: str) -> str:
+    """Which sudo rule a log command needs: docker/podman and journalctl have their own sudoers lines; every file read
+    (stat, head, tail, grep, zcat, ls, date) shares one. A server may allow sudo for docker and not for files."""
+    first = cmd.split(None, 1)[0].rsplit("/", 1)[-1] if cmd.strip() else ""
+    return first if first in ("docker", "podman", "journalctl") else "files"
+
+
 async def _run(ctx, vps: str, argv: list[str] | str, **kw) -> tuple[str | None, str]:
     """Run one command (checked like every server read). Reading a log the login user may not read is retried once
-    with 'sudo -n' (remembered per server). Returns (stdout, "") or (None, why)."""
+    with 'sudo -n' (remembered per server and per kind of command, see _sudo_group). Returns (stdout, "") or
+    (None, why)."""
     cmd = argv if isinstance(argv, str) else shlex.join(argv)
     sudo = ctx.__dict__.setdefault("log_sudo", {})
+    key = f"{vps}|{_sudo_group(cmd)}"
     for attempt in range(2):
-        full = ("sudo -n " + cmd) if sudo.get(vps) else cmd
+        full = ("sudo -n " + cmd) if sudo.get(key) else cmd
         r, why = await base.checked_run(ctx, vps, full, **kw)
         if r is None:
             return None, why
         err = (r.stderr or "").strip()
-        if _DENIED.search(err) and not sudo.get(vps) and attempt == 0:
-            sudo[vps] = True
+        # 'docker logs ... 2>&1' puts docker's own "permission denied" in stdout, so look there too when it failed.
+        probe = err if r.exit_status == 0 else err + "\n" + (r.stdout or "")[:500]
+        if _DENIED.search(probe) and not sudo.get(key) and attempt == 0:
+            sudo[key] = True
             continue
         grep = " grep " in f" {full} " or full.startswith(("grep", "sudo -n grep"))
         if r.exit_status not in (0, 1) or (r.exit_status == 1 and not grep) or (err and not r.stdout):
@@ -199,15 +210,55 @@ def _in_window(recs: list[list], since, until) -> list[list]:
 
 # ---------- sources ----------
 
+COMPOSE_SERVICE = "com.docker.compose.service"
+MAX_CONTAINERS = 40
+
+
+async def _cli(ctx, vps: str) -> str:
+    """docker, or podman on a server that has only podman (same commands for what read_log needs). Remembered."""
+    cache = ctx.__dict__.setdefault("container_cli", {})
+    if vps not in cache:
+        cache[vps] = "docker"
+        for prog in ("docker", "podman"):
+            out, _ = await _run(ctx, vps, ["command", "-v", prog])
+            if (out or "").strip():
+                cache[vps] = prog
+                break
+    return cache[vps]
+
+
+async def _containers(ctx, vps: str, service: str | None) -> list[str]:
+    """The containers on a server as ready docker:<name> sources (empty if the server has no docker or the login user
+    can't list them)."""
+    cli = await _cli(ctx, vps)
+    label = ("{{.Label \"" if cli == "docker" else "{{index .Labels \"") + COMPOSE_SERVICE + "\"}}"
+    out, _ = await _run(ctx, vps, [cli, "ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t" + label])
+    rows = []
+    for line in (out or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[0].strip():
+            continue
+        name, status, svc = parts[0].strip(), parts[1].strip(), (parts[2].strip() if len(parts) > 2 else "")
+        if service and service.lower() not in name.lower() and service.lower() != svc.lower():
+            continue
+        rows.append(f"- docker:{name}" + (f" (compose service {svc})" if svc else "") + f": {status}")
+    if len(rows) > MAX_CONTAINERS:
+        rows = rows[:MAX_CONTAINERS] + [f"- ... {len(rows) - MAX_CONTAINERS} more (give service= to narrow)"]
+    return rows
+
+
 async def _list_sources(ctx, vps: str, service: str | None) -> str:
     nodes = [n for n in store.nodes(kind="log_source") if not service or n.get("service") == service][:30]
+    conts = await _containers(ctx, vps, service)
+    cont_text = (f"\nContainers on {vps} (source=docker:<name>; a compose service name works too):\n"
+                 + "\n".join(conts)) if conts else ""
     if not nodes:
         return ("No log sources in the memory" + (f" for {service}" if service else "") + ". Give source= a file path, "
-                "journal:<systemd unit> or docker:<container>.")
+                "journal:<systemd unit> or docker:<container>." + cont_text)
     out = ["Known log sources (from the memory; sizes checked now):"]
     for n in nodes:
         det = n.get("details") or {}
-        path = det.get("path") or det.get("file") or ""
+        path = det.get("path") or det.get("file") or det.get("command") or ""
         line = f"- {n['name']} ({n.get('service') or '-'})"
         if isinstance(path, str) and path.startswith("/") and not any(c in path for c in "*?["):
             st, _ = await _run(ctx, vps, ["stat", "-c", "%s %Y", path])
@@ -220,7 +271,7 @@ async def _list_sources(ctx, vps: str, service: str | None) -> str:
         elif path:
             line += f": {path}"
         out.append(line)
-    return "\n".join(out)
+    return "\n".join(out) + cont_text
 
 
 async def _rotated(ctx, vps: str, path: str) -> str:
@@ -382,17 +433,73 @@ async def _journal(ctx, vps, unit, a) -> str:
                    notes)
 
 
+INSPECT_FMT = ("{{.Name}}|{{.State.Status}}|{{.State.StartedAt}}|{{.RestartCount}}|{{.State.ExitCode}}|"
+               "{{.State.OOMKilled}}|{{.HostConfig.LogConfig.Type}}|{{index .Config.Labels \"" + COMPOSE_SERVICE + "\"}}")
+
+
+async def _container_info(ctx, vps, name) -> tuple[dict | None, str]:
+    """(facts about the container, "") or (None, why). A compose service name is turned into its container."""
+    cli = await _cli(ctx, vps)
+    out, why = await _run(ctx, vps, [cli, "inspect", "--type", "container", "--format", INSPECT_FMT, name])
+    if out is None and "no such" in why.lower():
+        lst, _ = await _run(ctx, vps, [cli, "ps", "-a", "--filter", f"label={COMPOSE_SERVICE}={name}",
+                                       "--format", "{{.Names}}"])
+        names = [x.strip() for x in (lst or "").splitlines() if x.strip()]
+        if len(names) == 1:
+            return await _container_info(ctx, vps, names[0])
+        if len(names) > 1:
+            return None, (f"{name} is a compose service with {len(names)} containers on {vps}: {', '.join(names[:10])}. "
+                          f"Read one: source=docker:{names[0]}")
+        return None, (f"ERROR: no container or compose service named {name} on {vps}. Leave source out to list the "
+                      "containers.")
+    if out is None:
+        return None, why
+    p = out.strip().split("|")
+    if len(p) < 8:
+        return {"name": name}, ""
+    return {"name": p[0].lstrip("/") or name, "status": p[1], "started": p[2], "restarts": p[3], "exit": p[4],
+            "oom": p[5] == "true", "driver": p[6], "service": p[7]}, ""
+
+
+def _container_head(vps: str, c: dict, cli: str = "docker") -> str:
+    head = f"{cli} logs of {c['name']} on {vps}"
+    if c.get("service"):
+        head += f" (compose service {c['service']})"
+    if not c.get("status"):
+        return head + " (every line has its time)"
+    started = c["started"]
+    started = "never started" if started.startswith("0001") else f"last started {started[:19].replace('T', ' ')} UTC"
+    facts = [f"{c['status']}, {started}", f"{c['restarts']} restarts"]
+    if c["status"] != "running" and c["exit"] not in ("", "0"):
+        facts.append(f"last exit code {c['exit']}")
+    if c["oom"]:
+        facts.append("killed for memory (OOMKilled)")
+    facts.append(f"log driver {c['driver']}")
+    return (head + ": " + "; ".join(facts) + ". Every line has its time. The log covers this container since it was "
+            "created, across its restarts; a recreated container (new image or config) starts a new, empty log.")
+
+
 async def _docker(ctx, vps, name, a) -> str:
+    c, why = await _container_info(ctx, vps, name)
+    cli = await _cli(ctx, vps)
+    if c is None:
+        return f"{cli} logs of {name} on {vps}\n{why}"
+    name = c["name"]
+    head = _container_head(vps, c, cli)
+    if c.get("driver") == "none":
+        return head + "\nThis container keeps no logs (log driver none)."
     n = GREP_LINES if a["mode"] in ("count", "patterns") else min(int(a.get("last") or 5000), 5000)
-    argv = ["docker", "logs", "--timestamps"]
+    argv = [cli, "logs", "--timestamps"]
     if a["since"]:
         argv += ["--since", a["since"].strftime("%Y-%m-%dT%H:%M:%SZ")]
     if a["until"]:
         argv += ["--until", a["until"].strftime("%Y-%m-%dT%H:%M:%SZ")]
     argv += ["--tail", str(n), name]
     text, why = await _run(ctx, vps, shlex.join(argv) + " 2>&1", max_output=CHUNK + 10_000, keep="both")
-    head = f"docker logs of {name} on {vps} (every line has its time)"
     if text is None:
+        if "does not support reading" in why:
+            why += (f"\nThis container's logs go to the {c.get('driver')} log driver, which {cli} can't read back; "
+                    "read them where that driver sends them.")
         return head + "\n" + why
     recs = _records(text, lt.FORMATS[0], timezone.utc)
     notes = [f"only the newest {n:,} lines were read"] if text.count("\n") >= n else []

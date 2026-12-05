@@ -73,8 +73,18 @@ ssh_read (for the servers)
 - Keep commands small and filtered (e.g. `ss -tlnp`, `sudo docker ps --format '{{{{.Names}}}} {{{{.Image}}}} {{{{.Ports}}}}'`,
   `systemctl list-units --type=service --state=running --no-pager`, `crontab -l`, `cat /etc/nginx/nginx.conf`).
 - Log locations are in scope; log contents are out of scope. Record where logs are, not what is in them.
-- Docker commands run as `sudo docker ...` (the SSH user is not in the docker group; only ps, inspect, images and
-  compose ls/ps are allowed).
+- Docker commands run as `sudo docker ...` (the SSH user is usually not in the docker group). Allowed: ps, inspect,
+  images, image history, diff, top, port, stats --no-stream, system df, events with both --since and --until,
+  network/volume ls and inspect, and docker compose ls, ps, top, images and config --services. Not allowed: exec,
+  logs (log contents), full compose config (it prints secrets). The server's sudo rules may allow only plain docker
+  forms: for one compose project's containers use `sudo docker ps -a --filter label=com.docker.compose.project=NAME`
+  (the same as `docker compose -p NAME ps`).
+- Containers: find each compose project's files with `sudo docker compose ls --format json` (ConfigFiles) and read
+  them with cat. A container's labels name its project folder (com.docker.compose.project.working_dir) and its
+  compose service (com.docker.compose.service). Map a container to its code through its image, its compose service
+  and its bind mounts (`sudo docker inspect --format '{{{{json .Mounts}}}}' NAME`); a service built from source has a
+  `build:` entry in the compose file. Settings come from the compose file, env files (names only) and config files
+  mounted into the container.
 - Read a config file with ssh_read before you suggest changing it.
 
 web_search and web_fetch
@@ -133,7 +143,8 @@ found, and free-form details. Example details by kind:
 - table: columns (names only), indexes. cache: key pattern. file_store: bucket or folder. external_api: host.
 - setting: where it is set (name and location only; the value stays out). library: declared version, running
   version, mismatch yes/no.
-- log_source: path or command (e.g. journalctl -u api, docker logs api-1, /var/log/nginx/access.log), format,
+- log_source: path or command (e.g. journalctl -u api, docker:api-1 for a container's own log,
+  /var/log/nginx/access.log), format,
   what it records, default or custom (and which settings make it custom).
 Edges: exposes (service -> entry_point), contains (service -> component), passes_through (entry_point -> component),
 calls (entry_point/component -> entry_point, also across services), uses (entry_point/component -> resource;

@@ -128,6 +128,28 @@ async def close_all() -> None:
     _conns.clear()
 
 
+def _is_docker_logs(command: str) -> bool:
+    """True when every docker/podman call in the command reads logs (docker logs, docker container logs,
+    docker compose logs, docker-compose logs). A line that also inspects something keeps the inspect masking."""
+    from .readallow import docker_words
+    from .shellparse import parse
+    try:
+        cmds = [c for c in parse(command).commands if c.name in ("docker", "podman", "docker-compose", "podman-compose")]
+    except Exception:
+        return False
+    if not cmds:
+        return False
+    for c in cmds:
+        words = docker_words(c.argv[1:])[0]
+        if c.name.endswith("-compose"):
+            words = ["compose"] + words
+        if words[:1] in (["compose"], ["container"]):
+            words = words[1:]
+        if words[:1] != ["logs"]:
+            return False
+    return True
+
+
 def _mask_docker_inspect(text: str) -> str:
     """Docker/podman output: mask Env values, secrets passed as command arguments (Cmd, Args, Entrypoint,
     Healthcheck.Test, e.g. redis-server --requirepass X), and labels whose name looks secret."""
@@ -192,7 +214,9 @@ async def run(vps_name: str, command: str, timeout: int | None = None, raw: bool
     if truncated:
         out = cut_middle(out, cap) if keep == "both" else out[:cap]
     if not raw:
-        if re.search(r"\b(docker|podman)\b", command):   # any form: inspect, image inspect, --format json, ...
+        # any form: inspect, image inspect, --format json, ... but not log text: a container's JSON log lines would
+        # be re-indented into many lines (and the time on each line lost). Logs get the normal mask below.
+        if re.search(r"\b(docker|podman)(-compose)?\b", command) and not _is_docker_logs(command):
             out = _mask_docker_inspect(out)
         out, err = mask(out), mask(err)
     return Result(r.exit_status, out, err, truncated)

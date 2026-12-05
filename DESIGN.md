@@ -77,7 +77,7 @@ call a Jev URL).
 
 **Read-only mode:**
 - A normal user without sudo. **[you]**
-- For Docker, a narrow sudoers rule allows only `docker ps`, `inspect`, `images` and `compose ls/ps`. No `docker logs`. **[you]**
+- For Docker, a narrow sudoers rule allows only read commands (`ps`, `inspect`, `images`, `history`, `top`, `port`, `diff`, `stats`, `events`, `system df`, network/volume `ls`/`inspect`, `compose ls`) plus `docker logs` for investigations (the memory agent never reads logs). The exact line is in the README. **[you]**
 
 **Read-write mode:**
 - The user needs passwordless sudo, since vpsmon uses `sudo -n` so it never hangs on a password prompt.

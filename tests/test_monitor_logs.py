@@ -235,6 +235,100 @@ async def test_journal_and_docker_commands(cfg, monkeypatch):
     assert seen[-1].startswith("docker logs --timestamps --since 2026-11-30T08:00:00Z") and seen[-1].endswith("2>&1")
 
 
+class FakeDocker:
+    """Answers docker commands like a server where the login user needs sudo for docker but not for files."""
+    INSPECT = "/api-1|running|2026-11-30T07:55:00.123456789Z|3|0|false|json-file|api"
+
+    def __init__(self, denied_plain: bool = True, containers: dict[str, str] | None = None,
+                 log: str = "2026-11-30T08:00:01.000000000Z started\n"):
+        self.cmds, self.denied_plain, self.log = [], denied_plain, log
+        self.containers = containers if containers is not None else {"api-1": "api"}
+
+    async def run(self, vps, command, timeout=None, raw=False, **kw):
+        self.cmds.append(command)
+        sudo = command.startswith("sudo -n ")
+        cmd = command[8:] if sudo else command
+        if cmd.startswith("date"):
+            return ssh.Result(0, "+0000\n", "")
+        if not cmd.startswith("docker"):
+            return ssh.Result(0, "", "")
+        if self.denied_plain and not sudo:
+            msg = "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock"
+            return ssh.Result(1, msg + "\n", "") if cmd.endswith("2>&1") else ssh.Result(1, "", msg)
+        argv = shlex.split(cmd.replace(" 2>&1", ""))
+        if argv[1] == "inspect":
+            name = argv[-1]
+            if name not in self.containers:
+                return ssh.Result(1, "", f"Error: No such container: {name}")
+            return ssh.Result(0, self.INSPECT.replace("api-1", name).replace("|api", "|" + self.containers[name]) + "\n", "")
+        if argv[1] == "ps":
+            flt = [x.split("=", 2)[2] for x in argv if x.startswith("label=")]
+            rows = [(n, s) for n, s in self.containers.items() if not flt or s == flt[0]]
+            if flt:
+                return ssh.Result(0, "".join(n + "\n" for n, _ in rows), "")
+            return ssh.Result(0, "".join(f"{n}\tUp 2 hours\t{s}\n" for n, s in rows), "")
+        if argv[1] == "logs":
+            return ssh.Result(0, self.log, "")
+        raise AssertionError(command)
+
+
+async def test_docker_logs_denied_in_stdout_retries_with_sudo(cfg, monkeypatch):
+    """docker logs runs with 2>&1, so the daemon's "permission denied" arrives in stdout; read_log must still retry
+    with sudo. The sudo is remembered for docker only: file reads on the same server stay without sudo."""
+    cfg.jev.enabled = False
+    config.save(cfg)
+    s = FakeDocker()
+    monkeypatch.setattr(ssh, "run", s.run)
+    c = ctx()
+    out = await logs.read_log(c, "vps-1", source="docker:api-1", last=50)
+    assert s.cmds[-1].startswith("sudo -n docker logs") and s.cmds[-1].endswith("2>&1"), s.cmds
+    assert "1 entries" in out and c.log_sudo == {"vps-1|docker": True}
+    assert "running, last started 2026-11-30 07:55:00 UTC; 3 restarts; log driver json-file" in out
+    assert "compose service api" in out
+    await logs._run(c, "vps-1", ["stat", "-c", "%s %Y", "/var/log/syslog"])
+    assert s.cmds[-1] == "stat -c '%s %Y' /var/log/syslog"
+
+
+async def test_docker_log_line_saying_permission_denied_needs_no_sudo(cfg, monkeypatch):
+    cfg.jev.enabled = False
+    config.save(cfg)
+    s = FakeDocker(denied_plain=False, log="2026-11-30T08:00:01.000000000Z open /data: permission denied\n")
+    monkeypatch.setattr(ssh, "run", s.run)
+    c = ctx()
+    out = await logs.read_log(c, "vps-1", source="docker:api-1", last=50)
+    assert not any(x.startswith("sudo") for x in s.cmds) and "1 entries" in out and not c.__dict__.get("log_sudo")
+
+
+async def test_docker_compose_service_name_and_container_list(cfg, monkeypatch):
+    cfg.jev.enabled = False
+    config.save(cfg)
+    s = FakeDocker(denied_plain=False, containers={"shop-api-1": "api", "shop-web-1": "web", "shop-web-2": "web"})
+    monkeypatch.setattr(ssh, "run", s.run)
+    out = await logs.read_log(ctx(), "vps-1", source="docker:api", last=10)
+    assert "docker logs of shop-api-1 on vps-1 (compose service api)" in out and s.cmds[-1].endswith("shop-api-1 2>&1")
+    out = await logs.read_log(ctx(), "vps-1", source="docker:web", last=10)
+    assert "compose service with 2 containers" in out and "source=docker:shop-web-1" in out
+    out = await logs.read_log(ctx(), "vps-1", source="docker:nope", last=10)
+    assert "no container or compose service named nope" in out
+    out = await logs.read_log(ctx(), "vps-1")
+    assert "- docker:shop-api-1 (compose service api): Up 2 hours" in out and "No log sources in the memory" in out
+    out = await logs.read_log(ctx(), "vps-1", service="web")
+    assert "docker:shop-web-2" in out and "shop-api-1" not in out
+
+
+async def test_docker_log_commands_pass_the_allowlist():
+    """The commands read_log builds for containers pass vpsmon's own rules (log mode)."""
+    from vpsmon import readallow
+    for cmd in ["docker inspect --type container --format '" + logs.INSPECT_FMT + "' api-1",
+                "docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.Label \"com.docker.compose.service\"}}'",
+                "docker ps -a --filter label=com.docker.compose.service=api --format '{{.Names}}'",
+                "docker logs --timestamps --since 2026-11-30T08:00:00Z --until 2026-11-30T09:00:00Z --tail 50 api-1 2>&1"]:
+        d = readallow.classify(cmd, allow_logs=True)
+        assert d.ok, (cmd, d.reason)
+        d = readallow.classify("sudo -n " + cmd, allow_logs=True)
+        assert d.ok, (cmd, d.reason)
+
+
 async def test_read_log_commands_pass_the_allowlist(srv):
     """Every command read_log builds is checked like any other read; nothing is refused for these."""
     s = srv({"/var/log/app/worker.log": _iso_log(60_000, every_s=2)})
@@ -493,3 +587,33 @@ async def test_plan_items_need_refs_and_land_in_the_report(cfg):
     assert [(p["step"], p["status"], p["checked"]) for p in plan] == [
         ("connections", "ruled_out", True), ("disk", "done", False), ("locks", "done", False)]
     assert plan[0]["source"].startswith("memory: cheatsheet")
+
+
+async def test_alert_trends_use_raw_promql_strings_and_container_fallback(cfg, monkeypatch):
+    """The server filter is a regex with escaped dots: in a "..." PromQL string that is a bad escape and Prometheus refuses
+    the query, so it is a `raw` string. Container trends: by name, else by cgroup id (a cAdvisor that can't talk to
+    docker has no names), and nothing for a server without containers."""
+    from vpsmon import prom
+    cfg.jev.enabled = False
+    config.save(cfg)
+
+    async def fake_run(vps, command, timeout=None, raw=False, **kw):
+        return ssh.Result(1, "", "not here")
+    monkeypatch.setattr(ssh, "run", fake_run)
+    seen = []
+
+    async def fake_query(q, start=None, end=None, step=None, max_series=20, max_points=40):
+        seen.append(q)
+        if "container_memory" in q and "name!=" in q:
+            return "0 series"                                   # no names: the id form is tried next
+        if "container_cpu" in q:
+            return "0 series"                                   # neither form: left out
+        return "1 series\nvalue 1"
+    monkeypatch.setattr(prom, "query", fake_query)
+    start = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    text = await inv._start_context({"alerts": [{"starts_at": start, "labels": {"instance": "vps-1:9100"}}]}, ctx())
+    assert seen and all('instance=~"' not in q and "instance=~`" in q for q in seen), seen
+    assert "vps-1 load (1 min) over the alert window" in text
+    assert "top containers by memory (bytes) over the alert window" in text
+    assert any("container_memory" in q and "id=~`" in q for q in seen)
+    assert "top containers by CPU" not in text

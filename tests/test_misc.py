@@ -107,3 +107,34 @@ def test_build_patch_edits(cfg, tmp_path):
     ):
         p, err = suggestions.build_patch(edits)
         assert p is None and msg in err, (edits, err)
+
+
+def test_mask_database_address_without_scheme():
+    """Apps often take a database address as user:password@host:port with no scheme, for example
+    OrdersDbAddress=orders:<password>@db1:27017."""
+    for text, secret in [("OrdersDbAddress=orders:s3cr3t@db1:27017/?authSource=admin, x=1", "s3cr3t"),
+                         ('{"addr": "app:Pa:ss=1@db1:27017"}', "Pa:ss=1"), ("DB=app:hunter2@[::1]:5432", "hunter2"),
+                         ("conn app:hunter2@db.internal", "hunter2")]:
+        out = mask(text)
+        assert secret not in out and "[MASKED:password]" in out, out
+    for text in ["image nginx:1.25@sha256:0123456789abcdef0123456789abcdef", "INFO:root@host started",
+                 "mailto:bob@example.com", "git@github.com:org/repo.git", "time 12:30:45 user@host",
+                 "redis://cache:6379/0", "user bob@example.com logged in", "listening on 0.0.0.0:8080"]:
+        assert mask(text) == text, text
+
+
+def test_docker_log_output_is_not_reformatted_as_inspect():
+    from vpsmon import ssh
+    assert ssh._is_docker_logs("docker logs --tail 5 web 2>&1")
+    assert ssh._is_docker_logs("sudo -n docker compose -p x logs web")
+    assert ssh._is_docker_logs("docker container logs w | grep x")
+    assert not ssh._is_docker_logs("docker inspect web")
+    assert not ssh._is_docker_logs("docker logs w; docker inspect w")
+    assert not ssh._is_docker_logs("cat /var/log/x")
+
+
+def test_app_folders_from_containers():
+    from vpsmon import appfolders
+    out = "\n".join(["docker|/home/u/shop", "docker|/home/u/shop/src", "docker|/home/u/.ssh", "docker|/home/u/secrets/db",
+                     "docker|/srv/x", "docker|/home/u/certs", "docker|/home"])
+    assert appfolders.parse(out) == ["/home/u/shop", "/home/u/shop/src"]

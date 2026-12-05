@@ -59,3 +59,15 @@ async def test_rebuilt_command_writes_exactly_what_the_agent_meant(tmp_path):
     got = (tmp_path / "root/etc/nginx/conf.d/vpsmon_timed_log.conf").read_text()
     assert got == ("log_format timed_combined '$remote_addr - $remote_user [$time_local] \"$request\" $status "
                    "rt=$request_time us=\"$upstream_status\"';\n")
+
+
+def test_docker_restarts_read_option_values_right():
+    e = analyze(["docker compose -p shop restart api"])
+    assert e.services == [{"action": "restart", "target": "api", "via": "docker compose"}] and not e.blocked
+    e = analyze(["sudo docker restart -t 10 web"])
+    assert e.services == [{"action": "restart", "target": "web", "via": "docker"}] and not e.blocked
+    e = analyze(["docker kill -s HUP nginx"])
+    assert e.services[0]["action"] == "reload (SIGHUP)" and e.services[0]["target"] == "nginx"
+    assert analyze(["docker ps"]).reads == ["docker ps"]                        # a read is a read
+    for bad in ("docker compose -p shop up -d", "docker rm web", "docker exec web sh", "docker kill web"):
+        assert analyze([bad]).blocked, bad

@@ -114,6 +114,31 @@ def _alert_servers(alerts: list[dict]) -> list:
     return found
 
 
+CONTAINER_SNAPSHOT = ("docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}' | head -n 41",
+                      "docker stats --no-stream --format 'table {{.Name}}\\t{{.CPUPerc}}\\t{{.MemUsage}}' | head -n 41")
+
+
+async def _container_snapshot(ctx: mtools.InvContext, vps: str) -> list[str]:
+    """Containers on the server now (state with restarts and exit codes, CPU and memory), only if it runs docker (or
+    podman) and the login user may list them: plain if it is in the docker group, else through sudo. Nothing on
+    other servers."""
+    for prefix in ("", "sudo -n ", "podman:", "sudo -n podman:"):
+        cli = "podman" if prefix.endswith("podman:") else "docker"
+        prefix = prefix.replace("podman:", "")
+        r, _ = await mtools.base.checked_run(ctx, vps, f"{prefix}{cli} ps -aq")
+        if r is not None and r.exit_status == 0 and (r.stdout or "").strip():
+            break                                       # this form works and there are containers
+    else:
+        return []
+    out = []
+    for cmd in CONTAINER_SNAPSHOT:
+        cmd = prefix + cmd.replace("docker ", cli + " ", 1)
+        res, err = await mtools.call(ctx, "ssh_read", json.dumps({"vps": vps, "command": cmd}))
+        if not err:
+            out.append(f"$ {vps}: {cmd}\n{res}")
+    return out
+
+
 async def _start_context(inv: dict, ctx: mtools.InvContext) -> str:
     """What the agent sees first, before the task: the time, each server's clock and time zone, the alert window, a
     snapshot of the server(s) (each with a ref, like any result), and the playbooks that match the alerts."""
@@ -152,23 +177,43 @@ async def _start_context(inv: dict, ctx: mtools.InvContext) -> str:
                     "ps -eo pid,user,pcpu,pmem,rss,etime,comm --sort=-pcpu | head -n 8"):
             res, err = await mtools.call(ctx, "ssh_read", json.dumps({"vps": v.name, "command": cmd}))
             snap.append(f"$ {v.name}: {cmd}\n{res}" if not err else f"$ {v.name}: {cmd}\n{res[:200]}")
+        snap += await _container_snapshot(ctx, v.name)
     if snap:
         out.append("\nSnapshot now (each result has a ref you can cite):\n" + "\n\n".join(snap))
     if alerts and starts:
         trend = []
         w0 = (min(starts) - WINDOW_BEFORE).strftime("%Y-%m-%dT%H:%M:%SZ")
         for v in servers:
-            inst = f'instance=~"({re.escape(v.ip)}|{re.escape(v.name)}' + ("|localhost" if v.ip in ("127.0.0.1", "::1")
-                                                                         else "") + ')(:[0-9]+)?"'
-            for label, q in (("load (1 min)", f"node_load1{{{inst}}}"),
-                             ("CPU busy", f'1 - avg(rate(node_cpu_seconds_total{{mode="idle",{inst}}}[5m]))'),
-                             ("memory available", f"node_memory_MemAvailable_bytes{{{inst}}} / "
-                                                  f"node_memory_MemTotal_bytes{{{inst}}}")):
+            # a raw string (backticks): in "..." PromQL reads the regex's "\." as a bad escape and refuses the query
+            inst = f'instance=~`({re.escape(v.ip)}|{re.escape(v.name)}' + ("|localhost" if v.ip in ("127.0.0.1", "::1")
+                                                                         else "") + ')(:[0-9]+)?`'
+            # containers (cAdvisor): by name; a cAdvisor that can't talk to docker only has cgroup ids
+            # (/system.slice/docker-<id>.scope), so then by id (its first 12 characters = the docker ps id)
+            cid = 'id=~`.*(docker|libpod)[-/][0-9a-f]{12,}.*`'
+            for label, queries, optional in (
+                    ("load (1 min)", [f"node_load1{{{inst}}}"], False),
+                    ("CPU busy", [f'1 - avg(rate(node_cpu_seconds_total{{mode="idle",{inst}}}[5m]))'], False),
+                    ("memory available", [f"node_memory_MemAvailable_bytes{{{inst}}} / "
+                                          f"node_memory_MemTotal_bytes{{{inst}}}"], False),
+                    ("top containers by memory (bytes)",
+                     [f'topk(5, container_memory_working_set_bytes{{name!="",{inst}}})',
+                      f'topk(5, container_memory_working_set_bytes{{{cid},{inst}}})'], True),
+                    ("top containers by CPU (cores)",
+                     [f'topk(5, sum by (name) (rate(container_cpu_usage_seconds_total{{name!="",{inst}}}[5m])))',
+                      f'topk(5, sum by (id) (rate(container_cpu_usage_seconds_total{{{cid},{inst}}}[5m])))'], True)):
+                res = q = ""
                 try:
-                    res = await prom.query(q, w0, None, None, max_series=3, max_points=8)
+                    for q in queries:
+                        res = await prom.query(q, w0, None, None, max_series=5 if optional else 3, max_points=8)
+                        if not res.startswith("0 series"):
+                            break
                 except Exception as e:
+                    if optional:
+                        continue
                     trend.append(f"{v.name} {label}: not available ({str(e)[:80]})")
                     break                                  # Prometheus is down or unreachable: no more queries
+                if optional and res.startswith("0 series"):
+                    continue                               # this server has no containers in Prometheus
                 res = mtools._add_ref(ctx, "promql", {"query": q, "start": w0}, res)
                 trend.append(f"{v.name} {label} over the alert window:\n{res}")
         if trend:
