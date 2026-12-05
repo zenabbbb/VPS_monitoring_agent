@@ -59,7 +59,7 @@ This is a fresh test bed: we built it and checked that it starts, but we have no
 Test data: 962 users with their follows (Reed College Facebook graph) and about 10 posts each.
 
 ### A3. Set up vpsmon and build the memory (about 1 hour)
-
+Please note that the less token you use for generating the memory the less time it takes to be constructed, we suggest 3M.
 1. Open **VpsmonDashboard** and log in as `admin` with your password.
 2. **Settings → LLM API key:** paste your OpenRouter key and save.
 3. **Agent runs → Start full build.** The run page shows each step live. If it reaches its token limit it pauses; click **Continue**.
@@ -127,7 +127,7 @@ This is the app all our results come from. The stack rebuilds our 4-server test 
 Test data: 80 hotels, 501 users, about 500,000 bookings (May 2015 – Dec 2016).
 
 ### B3. Set up vpsmon and build the memory
-
+Please note that the less token you use for generating the memory the less time it takes to be constructed, we suggest 3M.
 Same as A3: log in as `admin`, paste the OpenRouter key under **Settings: secrets LLM API key**, then **Agent runs → Start full build**. Our builds on this app took 58–101 minutes and 3.3–4.1 million tokens.
 
 Optional, to let alerts start investigations on their own (as in our alert-driven tests):
