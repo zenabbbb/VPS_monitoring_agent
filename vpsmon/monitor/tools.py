@@ -20,7 +20,6 @@ S, I, B, OBJ = base.S, base.I, base.B, base.OBJ
 
 @dataclass
 class InvContext(base.RunContext):
-    hide_git = True                                           # class flag (not a field): run_script hides .git
     investigation_id: int = 0
     allow_logs: bool = True                                   # read log contents (secrets still blocked)
     memory_used: dict[str, str] = field(default_factory=dict)  # "kind:id" -> label
@@ -38,13 +37,12 @@ class InvContext(base.RunContext):
         self.memory_used.setdefault(f"{kind}:{id}", label)
 
 
-# No git tools here: the monitoring agent sees only the current code, not its history.
-SHARED = ["list_dir", "read_file", "grep", "glob", "run_script", "ssh_read",
+SHARED = ["list_dir", "read_file", "grep", "glob", "git_log", "git_diff", "git_show", "run_script", "ssh_read",
           "prometheus_query", "web_fetch", "graph_upsert_node", "graph_upsert_edge", "graph_delete"]
 PLAN_STATUSES = ["pending", "in_progress", "done", "ruled_out", "skipped"]
 # tool results that get a ref (E1, E2, ...) the report's evidence must point to
-REF_TOOLS = {"ssh_read", "read_log", "promql", "prometheus_query", "read_file", "grep", "glob", "list_dir",
-             "run_script", "graph_query", "cheatsheet_search", "web_search", "web_fetch"}
+REF_TOOLS = {"ssh_read", "read_log", "promql", "prometheus_query", "read_file", "grep", "glob", "list_dir", "git_log",
+             "git_diff", "git_show", "run_script", "graph_query", "cheatsheet_search", "web_search", "web_fetch"}
 HINT_TOOLS = {"web_search", "web_fetch"}             # their refs are hints, never evidence
 
 
@@ -126,15 +124,13 @@ def definitions(has_search: bool = True) -> list[dict]:
     ]
     if has_search:
         defs.insert(defs.index(next(d for d in defs if d["function"]["name"] == "web_fetch")), base._fn(
-            "web_search", f"Search forums for an error message other people hit, or for how a product or setting "
-            f"behaves (at most {forums.MAX_SEARCHES} searches per investigation). Give the exact error text, or a "
-            "short question such as 'redis maxmemory policy default'; names, IPs, paths and ids are removed "
-            "before it is sent. With package, vpsmon also searches that library's own repository and bug tracker. Results "
+            "web_search", f"Search forums for an error message other people hit (at most {forums.MAX_SEARCHES} "
+            "searches per investigation). Give the exact error text; names, IPs, paths and ids are removed before "
+            "it is sent. With package, vpsmon also searches that library's own repository and bug tracker. Results "
             "are hints, never evidence.",
-            {"error": {**S, "description": "the error message as it appears in the log, or a short question "
-                       "about how a product or setting behaves"},
+            {"error": {**S, "description": "the error message as it appears in the log"},
              "package": {**S, "description": "the library or program the error comes from, e.g. django, celery, "
-                         "sequelize, postgres"},
+                         "sequelize, nginx"},
              "ecosystem": {"type": "string", "enum": ["python", "node"]},
              "version": {**S, "description": "its installed version, if known"}}, ["error"]))
     return defs
